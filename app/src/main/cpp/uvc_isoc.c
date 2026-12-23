@@ -419,6 +419,8 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     c->frameCap = frameCap;
     c->bulk = bulk ? 1 : 0;
     c->bulkPayload = bulkPayload;
+    /* 批量端点可靠且有序：开局即认为已对齐，避免一直等 EOF 导致迟迟不出帧 */
+    c->aligned = c->bulk ? 1 : 0;
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
     if (c->pending == NULL || c->ready == NULL) {

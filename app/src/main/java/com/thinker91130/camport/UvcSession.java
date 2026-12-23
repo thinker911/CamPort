@@ -197,7 +197,7 @@ public final class UvcSession {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
 
-        int urbs = bulk ? 8 : 12;
+        int urbs = bulk ? 8 : 16;
         int packets = bulk ? 0 : 8;
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
@@ -325,12 +325,18 @@ public final class UvcSession {
                 return best;
             }
         }
+        /* 自动：用设备声明的默认帧间隔。拉到最高帧率会把等时带宽打满，
+           内核开始丢 iso 包（pktErr 飙升），画面就会卡和花 */
+        if (frame.defaultInterval > 0) {
+            return frame.defaultInterval;
+        }
+        int longest = 0;
         for (int value : frame.intervals) {
-            if (value > 0 && value <= 333333) {
-                return value;
+            if (value > longest) {
+                longest = value;
             }
         }
-        return frame.defaultInterval > 0 ? frame.defaultInterval : 333333;
+        return longest > 0 ? longest : 333333;
     }
 
     /** UVC probe/commit，结构 26 字节（UVC 1.0/1.1 到 dwMaxPayloadTransferSize）。 */
