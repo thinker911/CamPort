@@ -69,6 +69,15 @@ public final class UvcSession {
     }
 
     public void start() throws Failure {
+        try {
+            openAndStart();
+        } catch (Failure failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    private void openAndStart() throws Failure {
         UsbManager manager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
         UsbDevice device = target.device;
         if (manager == null) {
@@ -103,7 +112,12 @@ public final class UvcSession {
         }
         boolean bulk = streamEp.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK;
 
-        byte[] raw = UvcDescriptors.readConfig(manager, device);
+        connection = manager.openDevice(device);
+        if (connection == null) {
+            throw fail("打开设备失败");
+        }
+
+        byte[] raw = UvcDescriptors.readConfig(connection);
         UvcDescriptors.Info info = UvcDescriptors.parse(raw);
         Diag.log(context, "vs=" + info.vsInterface + " alt=" + info.vsAlt + " ep=0x"
                 + Integer.toHexString(info.endpointAddress) + " formats=" + info.formats.size()
@@ -135,10 +149,6 @@ public final class UvcSession {
         Diag.log(context, "pick format=" + format.index + (format.mjpeg ? " MJPEG" : " YUY2")
                 + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval);
 
-        connection = manager.openDevice(device);
-        if (connection == null) {
-            throw fail("打开设备失败");
-        }
         if (!connection.claimInterface(streamIf, true)) {
             throw fail("claim 接口失败（id=" + streamIf.getId() + " alt="
                     + streamIf.getAlternateSetting() + "）");
@@ -337,6 +347,7 @@ public final class UvcSession {
     private void loop(int frameSize) {
         byte[] buffer = new byte[frameSize];
         int frames = 0;
+        long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
         while (running) {
@@ -353,6 +364,12 @@ public final class UvcSession {
             listener.onFrame(buffer, n, width, height);
 
             long now = SystemClock.elapsedRealtime();
+            if (now - lastDiag >= 2000) {
+                lastDiag = now;
+                int[] st = UvcIsoc.stats();
+                Diag.log(context, "frames=" + frames + " nativeFrames=" + (st == null ? -1 : st[0])
+                        + " errors=" + (st == null ? -1 : st[1]));
+            }
             if (now - windowStart >= 500) {
                 float fps = windowFrames * 1000f / (now - windowStart);
                 int[] stats = UvcIsoc.stats();

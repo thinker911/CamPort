@@ -89,6 +89,22 @@ public final class UvcDescriptors {
             if (conn == null) {
                 return null;
             }
+            return readConfig(conn);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.close();
+            }
+        }
+    }
+
+    /** 复用已经打开的连接读配置描述符，避免在开流时再开一个 handle 抢设备 */
+    public static byte[] readConfig(UsbDeviceConnection conn) {
+        try {
+            if (conn == null) {
+                return null;
+            }
             byte[] head = new byte[9];
             int n = conn.controlTransfer(0x80, 0x06, 0x0200, 0, head, head.length, 1000);
             if (n < 9) {
@@ -103,10 +119,6 @@ public final class UvcDescriptors {
             return n >= 9 ? data : null;
         } catch (Throwable t) {
             return null;
-        } finally {
-            if (conn != null) {
-                conn.close();
-            }
         }
     }
 

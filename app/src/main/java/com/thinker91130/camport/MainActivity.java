@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
     private String sessionDevice;
 
     private boolean statsVisible = true;
+    private long lastStartAt;
     private boolean cameraPrompted;
 
     private final BroadcastReceiver hotplug = new BroadcastReceiver() {
@@ -65,6 +66,16 @@ public class MainActivity extends Activity {
         stats = findViewById(R.id.stats);
         statLine1 = findViewById(R.id.statLine1);
         statLine2 = findViewById(R.id.statLine2);
+
+        renderer = new YuvRenderer();
+        renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
+        renderer.setMirror(Prefs.getBool(this, Prefs.MIRROR, false));
+        surface = new GLSurfaceView(this);
+        surface.setEGLContextClientVersion(2);
+        surface.setRenderer(renderer);
+        surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+        videoHost.addView(surface, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         findViewById(R.id.capCamera).setOnClickListener(v -> hint("拍照还在接最后一段，先看画面"));
         findViewById(R.id.capFps).setOnClickListener(v -> {
@@ -151,6 +162,11 @@ public class MainActivity extends Activity {
     }
 
     private void startIfReady(DeviceScanner.Dev dev) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastStartAt < 800) {
+            return;
+        }
+        lastStartAt = now;
         statLine1.setText(dev.label);
         statLine2.setText(dev.isIso() ? "正在开流…" : "批量传输设备");
         if (!usbManager.hasPermission(dev.device)) {
@@ -177,18 +193,7 @@ public class MainActivity extends Activity {
             return;
         }
         sessionDevice = dev.device.getDeviceName();
-
-        renderer = new YuvRenderer();
-        renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
-        renderer.setMirror(Prefs.getBool(this, Prefs.MIRROR, false));
-
-        surface = new GLSurfaceView(this);
-        surface.setEGLContextClientVersion(2);
-        surface.setRenderer(renderer);
-        surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
-        videoHost.removeAllViews();
-        videoHost.addView(surface, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        applyViewPrefs();
 
         session = new UvcSession(this, dev, new UvcSession.Listener() {
             @Override
@@ -244,12 +249,6 @@ public class MainActivity extends Activity {
             session = null;
         }
         sessionDevice = null;
-        videoHost.removeAllViews();
-        surface = null;
-        if (renderer != null) {
-            renderer.release();
-            renderer = null;
-        }
     }
 
     private void applyViewPrefs() {

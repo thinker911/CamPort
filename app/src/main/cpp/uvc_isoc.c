@@ -46,6 +46,7 @@ typedef struct {
 
 static uvc_t *g_ctx = NULL;
 static char g_lastError[256];
+static void release_ctx(uvc_t *c);
 
 static void set_error(const char *where) {
     int e = errno;
@@ -275,8 +276,11 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     (void) env;
     (void) clz;
     if (g_ctx != NULL) {
-        LOGE("already running");
-        return -1;
+        /* 上一会话没来得及收尾：强制回收，避免 fd 已关还继续投 URB */
+        LOGE("previous session still alive, force releasing");
+        uvc_t *old = g_ctx;
+        g_ctx = NULL;
+        release_ctx(old);
     }
     if (fd < 0 || maxPacket <= 0 || frameCap <= 0) {
         return -2;
