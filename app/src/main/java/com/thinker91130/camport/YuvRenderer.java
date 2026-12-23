@@ -15,8 +15,10 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
                     + "varying vec2 vTex;\n"
                     + "uniform vec2 uScale;\n"
                     + "uniform mat2 uRot;\n"
+                    + "uniform vec2 uFlip;\n"
                     + "void main() {\n"
-                    + "  vTex = aPos * 0.5 + 0.5;\n"
+                    + "  vec2 t = aPos * 0.5 + 0.5;\n"
+                    + "  vTex = vec2(uFlip.x < 0.0 ? 1.0 - t.x : t.x, uFlip.y < 0.0 ? 1.0 - t.y : t.y);\n"
                     + "  gl_Position = vec4(uRot * (aPos * uScale), 0.0, 1.0);\n"
                     + "}\n";
 
@@ -44,12 +46,14 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
     private int height;
 
     private volatile int rotation;
-    private volatile boolean mirror;
+    private volatile boolean mirrorH;
+    private volatile boolean mirrorV;
 
     private int program;
     private int aPos;
     private int uScale;
     private int uRot;
+    private int uFlip;
     private int uY;
     private int uUV;
     private int texY;
@@ -63,8 +67,13 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         rotation = ((degrees % 360) + 360) % 360;
     }
 
+    public void setMirror(boolean horizontal, boolean vertical) {
+        mirrorH = horizontal;
+        mirrorV = vertical;
+    }
+
     public void setMirror(boolean value) {
-        mirror = value;
+        mirrorH = value;
     }
 
     public void pushFrame(byte[] src, int length, int w, int h) {
@@ -117,6 +126,7 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         aPos = GLES20.glGetAttribLocation(program, "aPos");
         uScale = GLES20.glGetUniformLocation(program, "uScale");
         uRot = GLES20.glGetUniformLocation(program, "uRot");
+        uFlip = GLES20.glGetUniformLocation(program, "uFlip");
         uY = GLES20.glGetUniformLocation(program, "uY");
         uUV = GLES20.glGetUniformLocation(program, "uUV");
 
@@ -196,9 +206,7 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         } else {
             sx = imageAspect / viewAspect;
         }
-        if (mirror) {
-            sx = -sx;
-        }
+
         GLES20.glUniform2f(uScale, sx, sy);
 
         float[] rot;
@@ -217,6 +225,9 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
                 break;
         }
         GLES20.glUniformMatrix2fv(uRot, 1, false, rot, 0);
+        if (uFlip >= 0) {
+            GLES20.glUniform2f(uFlip, mirrorH ? -1f : 1f, mirrorV ? -1f : 1f);
+        }
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);

@@ -45,16 +45,22 @@ public class MainActivity extends Activity {
     private long lastStartAt;
     private DeviceScanner.Dev currentDev;
 
-    /** 镜像：自动模式下内窥镜（等时设备）默认开、采集卡默认关 */
-    private boolean mirrorFor(DeviceScanner.Dev dev) {
-        int mode = Prefs.getInt(this, Prefs.MIRROR_MODE, -1);
-        if (mode == 0) {
-            return false;
+    /** 镜像：自动模式下内窥镜（等时设备）默认左右镜像，采集卡不镜像；手动按两个开关走 */
+    private void applyMirror(DeviceScanner.Dev dev) {
+        if (renderer == null) {
+            return;
         }
-        if (mode == 1) {
-            return true;
+        boolean auto = Prefs.getInt(this, Prefs.MIRROR_MODE, -1) != 0;
+        boolean h;
+        boolean v;
+        if (auto) {
+            h = dev != null && dev.isIso();
+            v = false;
+        } else {
+            h = Prefs.getBool(this, Prefs.MIRROR_H, false);
+            v = Prefs.getBool(this, Prefs.MIRROR_V, false);
         }
-        return dev != null && dev.isIso();
+        renderer.setMirror(h, v);
     }
     private String runningSignature;
     private boolean cameraPrompted;
@@ -83,7 +89,7 @@ public class MainActivity extends Activity {
 
         renderer = new YuvRenderer();
         renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
-        renderer.setMirror(mirrorFor(null));
+        applyMirror(null);
         surface = new GLSurfaceView(this);
         surface.setEGLContextClientVersion(2);
         surface.setRenderer(renderer);
@@ -282,7 +288,7 @@ public class MainActivity extends Activity {
     private void applyViewPrefs() {
         if (renderer != null) {
             renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
-            renderer.setMirror(mirrorFor(currentDev));
+            applyMirror(currentDev);
         }
     }
 

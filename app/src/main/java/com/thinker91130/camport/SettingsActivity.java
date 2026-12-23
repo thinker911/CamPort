@@ -45,6 +45,17 @@ public class SettingsActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
+
+        /* 内容不能钻到状态栏/导航栏底下：按系统栏实际高度给留白 */
+        final int baseTop = root.getPaddingTop();
+        final int baseBottom = root.getPaddingBottom();
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getSystemWindowInsetTop();
+            int bottom = insets.getSystemWindowInsetBottom();
+            v.setPadding(v.getPaddingLeft(), baseTop + top, v.getPaddingRight(), baseBottom + bottom);
+            return insets;
+        });
+        root.requestApplyInsets();
     }
 
     // ---------------- 结构 ----------------
@@ -168,10 +179,18 @@ public class SettingsActivity extends Activity {
         LinearLayout card = card();
         addSwitchRow(card, "录像", "启动录像功能", Prefs.getBool(this, Prefs.RECORD, false),
                 (b, checked) -> Prefs.setBool(this, Prefs.RECORD, checked), false);
-        int mirrorMode = Prefs.getInt(this, Prefs.MIRROR_MODE, -1);
-        addSegmentRow(card, "镜像画面", new String[]{"自动", "关", "开"},
-                mirrorMode == 0 ? 1 : mirrorMode == 1 ? 2 : 0,
-                index -> Prefs.setInt(this, Prefs.MIRROR_MODE, index == 1 ? 0 : index == 2 ? 1 : -1), true);
+        boolean auto = Prefs.getInt(this, Prefs.MIRROR_MODE, -1) != 0;
+        addSwitchRow(card, "镜像设置", "自动：内窥镜左右镜像，采集卡不镜像",
+                auto, (b, checked) -> {
+                    Prefs.setInt(this, Prefs.MIRROR_MODE, checked ? -1 : 0);
+                    recreate();
+                }, true);
+        if (!auto) {
+            addSwitchRow(card, "左右镜像", "水平翻转画面", Prefs.getBool(this, Prefs.MIRROR_H, false),
+                    (b, checked) -> Prefs.setBool(this, Prefs.MIRROR_H, checked), true);
+            addSwitchRow(card, "上下镜像", "垂直翻转画面", Prefs.getBool(this, Prefs.MIRROR_V, false),
+                    (b, checked) -> Prefs.setBool(this, Prefs.MIRROR_V, checked), true);
+        }
         addSwitchRow(card, "时间戳水印", "在截图上叠加时间", Prefs.getBool(this, Prefs.WATERMARK, true),
                 (b, checked) -> Prefs.setBool(this, Prefs.WATERMARK, checked), true);
         addSwitchRow(card, "自动重连", "连接断开后自动重连", Prefs.getBool(this, Prefs.AUTO_RECONNECT, true),
