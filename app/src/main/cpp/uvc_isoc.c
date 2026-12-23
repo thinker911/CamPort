@@ -44,6 +44,10 @@ typedef struct {
     int drops;
     int aligned;
     int bulkPayload;
+    unsigned char *stage;
+    int stageLen;
+    int stageCap;
+    int pktErr;
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -73,67 +77,131 @@ static void publish_frame(uvc_t *c) {
     c->pendingLen = 0;
 }
 
-/* UVC 1.0/1.1 payload header：2 字节，bit0 FID，bit1 EOF。
-   定长 YUY2 帧：先等 FID 跳变把起点对齐到帧首，再按字节连续累积，
-   只有攒满整帧才发布；不足一帧的残片一律丢弃，避免把半截帧推给渲染器造成闪烁。 */
-static void feed(uvc_t *c, const unsigned char *data, int len) {
-    if (len < 2) {
+/* ---------------- 帧拼装 ----------------
+   规则：一帧固定 frameCap 字节；只有攒满整帧才发布，残帧一律丢弃。
+   起点对齐靠 payload header 的 EOF 位：EOF 之后即为帧首。 */
+
+static void push_bytes(uvc_t *c, const unsigned char *p, int n) {
+    while (n > 0) {
+        int room = c->frameCap - c->pendingLen;
+        int take = n < room ? n : room;
+        if (take > 0) {
+            memcpy(c->pending + c->pendingLen, p, (size_t) take);
+            c->pendingLen += take;
+            p += take;
+            n -= take;
+        }
+        if (c->pendingLen >= c->frameCap) {
+            publish_frame(c);
+        } else {
+            break;
+        }
+    }
+}
+
+/* 一个 payload（已剥头）到达：负责 FID 换帧检测与 EOF 收尾 */
+static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid, int eof) {
+    if (!c->aligned) {
+        /* 起点未对齐：只等某个 payload 的 EOF 出现，之后从帧首开始收 */
+        if (eof) {
+            c->aligned = 1;
+            c->hasFid = 1;
+            c->lastFid = fid;
+            c->pendingLen = 0;
+        }
         return;
     }
-    int headerLen = data[0];
-    unsigned char info = data[1];
-    if (headerLen < 2 || headerLen > len) {
-        headerLen = 2;
-    }
-    int payloadLen = len - headerLen;
-    int fid = info & 0x01;
-    int eof = (info & 0x02) != 0;
 
-    if (!c->hasFid) {
-        /* 流刚起，第一个包大概率是上一帧的尾巴：丢掉，等 FID 跳变 */
-        c->hasFid = 1;
-        c->lastFid = fid;
+    if (c->hasFid && fid != c->lastFid && c->pendingLen > 0) {
+        /* FID 变了但上一帧没收满：残帧丢弃 */
+        c->drops++;
         c->pendingLen = 0;
-        c->aligned = 0;
-        return;
     }
+    c->hasFid = 1;
+    c->lastFid = fid;
 
-    if (fid != c->lastFid) {
-        /* 帧边界：上一帧如果没攒满就是残帧，丢弃 */
+    push_bytes(c, data, len);
+
+    if (eof) {
         if (c->pendingLen == c->frameCap) {
             publish_frame(c);
         } else if (c->pendingLen > 0) {
             c->drops++;
             c->pendingLen = 0;
         }
-        c->pendingLen = 0;
-        c->lastFid = fid;
-        c->aligned = 1;
     }
+}
 
-    if (!c->aligned) {
+/* 解析 2..12 字节的 payload header */
+static int parse_header(const unsigned char *p, int len, int *fid, int *eof) {
+    if (len < 2) {
+        return 0;
+    }
+    int hl = p[0];
+    if (hl < 2 || hl > 12 || hl > len) {
+        hl = 2;
+    }
+    unsigned char info = p[1];
+    *fid = info & 0x01;
+    *eof = (info & 0x02) != 0;
+    return hl;
+}
+
+/* 等时：每个 iso 包自带 header */
+static void feed(uvc_t *c, const unsigned char *data, int len) {
+    int fid = 0;
+    int eof = 0;
+    int hl = parse_header(data, len, &fid, &eof);
+    if (hl <= 0) {
         return;
     }
+    accept_payload(c, data + hl, len - hl, fid, eof);
+}
 
-    if (payloadLen > 0) {
-        int room = c->frameCap - c->pendingLen;
-        if (payloadLen > room) {
-            payloadLen = room;
+/* 批量：一个传输里可能塞多个 payload，也可能把一个 payload 截断到两个传输，
+   统一先落进暂存区，再按「每 payload 固定 bulkPayload 字节（帧尾按剩余量）」切分 */
+static void drain_bulk(uvc_t *c) {
+    int off = 0;
+    while (c->stageLen - off >= 2) {
+        int fid = 0;
+        int eof = 0;
+        const unsigned char *p = c->stage + off;
+        int hl = parse_header(p, c->stageLen - off, &fid, &eof);
+        if (hl <= 0) {
+            break;
         }
-        if (payloadLen > 0) {
-            memcpy(c->pending + c->pendingLen, data + headerLen, (size_t) payloadLen);
-            c->pendingLen += payloadLen;
+        int avail = c->stageLen - off - hl;
+        int per = c->bulkPayload >= 512 ? c->bulkPayload : avail;
+
+        if (!c->aligned) {
+            /* 未对齐：整段跳过，只找带 EOF 的 payload */
+            int skip = avail < per ? avail : per;
+            if (avail < per && !eof) {
+                break;      /* 数据还没收全，等下一个传输 */
+            }
+            if (eof) {
+                c->aligned = 1;
+                c->hasFid = 1;
+                c->lastFid = fid;
+                c->pendingLen = 0;
+            }
+            off += hl + skip;
+            continue;
         }
+
+        int remaining = c->frameCap - c->pendingLen;
+        int take = per < remaining ? per : remaining;
+        if (avail < take) {
+            break;      /* 等更多数据 */
+        }
+        accept_payload(c, p + hl, take, fid, eof);
+        off += hl + take;
     }
-
-    if (c->pendingLen >= c->frameCap) {
-        publish_frame(c);
-        c->aligned = 0;   /* 等下一个 FID 跳变重新对齐 */
-    } else if (eof) {
-        /* 设备标了帧尾但字节数不对：这一帧不完整，丢掉 */
-        c->drops++;
-        c->pendingLen = 0;
-        c->aligned = 0;
+    if (off > 0) {
+        c->stageLen -= off;
+        if (c->stageLen > 0) {
+            memmove(c->stage, c->stage + off, (size_t) c->stageLen);
+        }
     }
 }
 
@@ -174,6 +242,7 @@ static void *uvc_thread(void *arg) {
         } else if (u->type == USBDEVFS_URB_TYPE_ISO) {
             for (int i = 0; i < u->number_of_packets; i++) {
                 if (u->iso_frame_desc[i].status != 0) {
+                    c->pktErr++;
                     continue;
                 }
                 int actual = (int) u->iso_frame_desc[i].actual_length;
@@ -194,7 +263,22 @@ static void *uvc_thread(void *arg) {
             if (actual > c->xferMax) {
                 c->xferMax = actual;
             }
-            feed(c, u->buffer, actual);
+            if (c->stageLen + actual > c->stageCap) {
+                int cap = c->stageCap > 0 ? c->stageCap : 131072;
+                while (cap < c->stageLen + actual) {
+                    cap *= 2;
+                }
+                unsigned char *grown = (unsigned char *) realloc(c->stage, (size_t) cap);
+                if (grown == NULL) {
+                    c->stageLen = 0;
+                    continue;
+                }
+                c->stage = grown;
+                c->stageCap = cap;
+            }
+            memcpy(c->stage + c->stageLen, u->buffer, (size_t) actual);
+            c->stageLen += actual;
+            drain_bulk(c);
         }
 
         reset_urb(c, u);
@@ -240,13 +324,9 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
     int bufSize;
     if (c->bulk) {
         urbSize = (int) sizeof(struct usbdevfs_urb);
-        /* 缓冲正好一个 payload：设备会把 URB 填满，缓冲过大就会在一个 URB 里塞进
-           两个 payload，第二个的 2 字节头会被当成像素数据，画面整体错位 */
-        if (c->bulkPayload >= 512 && c->bulkPayload <= 65534) {
-            bufSize = c->bulkPayload + 2;
-        } else {
-            bufSize = 32768;
-        }
+        /* 设备会把 URB 填满、一个传输里可能含多个 payload，
+           由 stage 暂存区按 payload 长度切分，这里保持较大缓冲减少取数次数 */
+        bufSize = 32768;
     } else {
         urbSize = (int) (sizeof(struct usbdevfs_urb)
                          + sizeof(struct usbdevfs_iso_packet_desc) * (size_t) packets);
@@ -301,6 +381,7 @@ static void release_ctx(uvc_t *c) {
     free(c->urbs);
     free(c->buffers);
     free(c->pending);
+    free(c->stage);
     free(c->ready);
     if (c->mutexReady) {
         pthread_mutex_destroy(&c->lock);
@@ -411,7 +492,7 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
         values[2] = g_ctx->drops;
-        values[3] = g_ctx->xferCount;
+        values[3] = g_ctx->pktErr;
         values[4] = g_ctx->xferCount > 0 ? (int) (g_ctx->xferSum / g_ctx->xferCount) : 0;
         values[5] = g_ctx->xferMax;
     }

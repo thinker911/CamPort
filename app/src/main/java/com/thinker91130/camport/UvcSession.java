@@ -135,7 +135,19 @@ public final class UvcSession {
             throw fail("UVC 描述符解析失败");
         }
 
+        String wantedFormat = Prefs.getString(context, Prefs.FORMAT, "auto");
         UvcDescriptors.Format format = null;
+        if ("MJPEG".equalsIgnoreCase(wantedFormat)) {
+            for (UvcDescriptors.Format f : info.formats) {
+                if (f.mjpeg && !f.frames.isEmpty()) {
+                    format = f;
+                    break;
+                }
+            }
+            if (format != null) {
+                throw fail("MJPEG 解码尚未实现，请把格式切回自动或 YUY2");
+            }
+        }
         for (UvcDescriptors.Format f : info.formats) {
             if (!f.mjpeg && !f.frames.isEmpty()) {
                 format = f;
@@ -286,7 +298,33 @@ public final class UvcSession {
         return best;
     }
 
+    /** 帧间隔：自动用设备默认；指定帧率时挑最接近的可用档位 */
     private int pickInterval(UvcDescriptors.Frame frame) {
+        String want = Prefs.getString(context, Prefs.FPS, "auto");
+        int targetFps = 0;
+        try {
+            targetFps = Integer.parseInt(want);
+        } catch (Throwable ignored) {
+            targetFps = 0;
+        }
+        if (targetFps > 0 && !frame.intervals.isEmpty()) {
+            int best = -1;
+            int bestDiff = Integer.MAX_VALUE;
+            for (int interval : frame.intervals) {
+                if (interval <= 0) {
+                    continue;
+                }
+                int fps = (int) Math.round(10000000.0 / interval);
+                int diff = Math.abs(fps - targetFps);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    best = interval;
+                }
+            }
+            if (best > 0) {
+                return best;
+            }
+        }
         for (int value : frame.intervals) {
             if (value > 0 && value <= 333333) {
                 return value;
@@ -385,8 +423,8 @@ public final class UvcSession {
                 Diag.log(context, "frames=" + frames + " nativeFrames=" + (st == null ? -1 : st[0])
                         + " errors=" + (st == null ? -1 : st[1])
                         + " drops=" + (st == null ? -1 : st[2])
-                        + " xfer=" + (st == null ? -1 : st[3]) + "/" + (st == null ? -1 : st[4])
-                        + "/" + (st == null ? -1 : st[5]));
+                        + " pktErr=" + (st == null ? -1 : st[3])
+                        + " xfer=" + (st == null ? -1 : st[4]) + "/" + (st == null ? -1 : st[5]));
             }
             if (now - windowStart >= 500) {
                 float fps = windowFrames * 1000f / (now - windowStart);

@@ -43,6 +43,7 @@ public class MainActivity extends Activity {
 
     private boolean statsVisible = true;
     private long lastStartAt;
+    private String runningSignature;
     private boolean cameraPrompted;
 
     private final BroadcastReceiver hotplug = new BroadcastReceiver() {
@@ -108,7 +109,15 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyViewPrefs();
+        if (session != null && !streamSignature().equals(runningSignature)) {
+            /* 设置页改过格式/帧率，回来重新开流 */
+            stopSession();
+        }
         refresh();
+    }
+
+    private String streamSignature() {
+        return Prefs.getString(this, Prefs.FORMAT, "auto") + "|" + Prefs.getString(this, Prefs.FPS, "auto");
     }
 
     @Override
@@ -230,6 +239,7 @@ public class MainActivity extends Activity {
 
         try {
             session.start();
+            runningSignature = streamSignature();
             emptyState.setVisibility(View.GONE);
             if (session != null) {
                 hint(session.state());

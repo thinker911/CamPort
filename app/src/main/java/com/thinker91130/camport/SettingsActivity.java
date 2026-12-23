@@ -111,11 +111,19 @@ public class SettingsActivity extends Activity {
         DeviceScanner.Dev dev = DeviceScanner.primary(this);
 
         addInfo(card, "视频设备", dev == null ? "未连接" : dev.label, false);
-        addInfo(card, "格式", Prefs.getString(this, Prefs.FORMAT, "MJPEG"), true);
+        addInfo(card, "格式", formatLabel(), true);
         addInfo(card, "实时帧率", "—", true);
         addInfo(card, "渲染耗时", "—", true);
         addInfo(card, "分辨率", "—", true);
         return card;
+    }
+
+    private String formatLabel() {
+        String format = Prefs.getString(this, Prefs.FORMAT, "auto");
+        String fps = Prefs.getString(this, Prefs.FPS, "auto");
+        String f = "auto".equalsIgnoreCase(format) ? "自动" : format;
+        String r = "auto".equalsIgnoreCase(fps) ? "自动" : fps + "fps";
+        return f + " · " + r;
     }
 
     private void addInfo(LinearLayout card, String label, String value, boolean divider) {
@@ -141,14 +149,18 @@ public class SettingsActivity extends Activity {
     private View qualityCard() {
         LinearLayout card = card();
 
-        int fps = Prefs.getInt(this, Prefs.FPS, 30);
-        addSegmentRow(card, "帧速率", new String[]{"30", "60"},
-                fps >= 60 ? 1 : 0, index -> Prefs.setInt(this, Prefs.FPS, index == 1 ? 60 : 30), false);
+        String fps = Prefs.getString(this, Prefs.FPS, "auto");
+        int fpsIndex = "15".equals(fps) ? 1 : "30".equals(fps) ? 2 : "60".equals(fps) ? 3 : 0;
+        addSegmentRow(card, "帧速率", new String[]{"自动", "15", "30", "60"}, fpsIndex,
+                index -> Prefs.setString(this, Prefs.FPS, index == 1 ? "15" : index == 2 ? "30"
+                        : index == 3 ? "60" : "auto"), false);
 
-        String format = Prefs.getString(this, Prefs.FORMAT, "MJPEG");
-        addSegmentRow(card, "格式", new String[]{"MJPEG", "YUY2"},
-                "YUY2".equalsIgnoreCase(format) ? 1 : 0,
-                index -> Prefs.setString(this, Prefs.FORMAT, index == 1 ? "YUY2" : "MJPEG"), true);
+        String format = Prefs.getString(this, Prefs.FORMAT, "auto");
+        int formatIndex = "YUY2".equalsIgnoreCase(format) ? 1
+                : "MJPEG".equalsIgnoreCase(format) ? 2 : 0;
+        addSegmentRow(card, "格式", new String[]{"自动", "YUY2", "MJPEG"}, formatIndex,
+                index -> Prefs.setString(this, Prefs.FORMAT, index == 1 ? "YUY2"
+                        : index == 2 ? "MJPEG" : "auto"), true);
         return card;
     }
 
