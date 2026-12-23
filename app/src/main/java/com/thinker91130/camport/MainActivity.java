@@ -2,6 +2,7 @@ package com.thinker91130.camport;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -10,7 +11,9 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
+import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -23,14 +26,23 @@ import android.widget.Toast;
 public class MainActivity extends Activity {
 
     private static final int REQ_CAMERA = 1001;
+    private static final String ACTION_USB_PERMISSION = "com.thinker91130.camport.USB_PERMISSION";
 
     private View emptyState;
+    private FrameLayout videoHost;
     private LinearLayout capsuleBar;
     private LinearLayout stats;
     private TextView statLine1;
     private TextView statLine2;
 
+    private UsbManager usbManager;
+    private GLSurfaceView surface;
+    private YuvRenderer renderer;
+    private UvcSession session;
+    private String sessionDevice;
+
     private boolean statsVisible = true;
+    private boolean cameraPrompted;
 
     private final BroadcastReceiver hotplug = new BroadcastReceiver() {
         @Override
@@ -45,13 +57,16 @@ public class MainActivity extends Activity {
         CrashLog.install(this);
         setContentView(R.layout.activity_main);
 
+        usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+
+        videoHost = findViewById(R.id.videoHost);
         emptyState = findViewById(R.id.emptyState);
         capsuleBar = findViewById(R.id.capsuleBar);
         stats = findViewById(R.id.stats);
         statLine1 = findViewById(R.id.statLine1);
         statLine2 = findViewById(R.id.statLine2);
 
-        findViewById(R.id.capCamera).setOnClickListener(v -> hint("视频通路接入后即可拍照"));
+        findViewById(R.id.capCamera).setOnClickListener(v -> hint("拍照还在接最后一段，先看画面"));
         findViewById(R.id.capFps).setOnClickListener(v -> {
             statsVisible = !statsVisible;
             stats.setVisibility(statsVisible ? View.VISIBLE : View.GONE);
@@ -62,13 +77,16 @@ public class MainActivity extends Activity {
         IntentFilter filter = new IntentFilter();
         filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        filter.addAction(ACTION_USB_PERMISSION);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(hotplug, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(hotplug, filter);
         }
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                && !cameraPrompted) {
+            cameraPrompted = true;
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
         }
 
@@ -78,7 +96,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        applyViewPrefs();
         refresh();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopSession();
     }
 
     @Override
@@ -90,6 +115,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        stopSession();
         try {
             unregisterReceiver(hotplug);
         } catch (Throwable ignored) {
@@ -100,27 +126,140 @@ public class MainActivity extends Activity {
         startActivity(new Intent(this, SettingsActivity.class));
     }
 
-    // ---------------- 状态与方向 ----------------
+    // ---------------- 采集会话 ----------------
 
     private void refresh() {
         DeviceScanner.Dev dev = DeviceScanner.primary(this);
         boolean has = dev != null;
 
         emptyState.setVisibility(has ? View.GONE : View.VISIBLE);
-        capsuleBar.setAlpha(has ? 1f : 0.45f);
+        capsuleBar.setAlpha(1f);
 
-        if (has) {
-            statLine1.setText(dev.label);
-            statLine2.setText((dev.kind == DeviceScanner.Kind.CAPTURE ? "采集卡" : "摄像头")
-                    + (dev.isIso() ? " · 等时传输" : " · 批量传输"));
-        } else {
+        if (!has) {
+            stopSession();
             statLine1.setText("未连接");
             statLine2.setText("");
+        } else if (session != null && !dev.device.getDeviceName().equals(sessionDevice)) {
+            // 换成另一台设备了，先停旧的再开新的
+            stopSession();
+            startIfReady(dev);
+        } else if (session == null) {
+            startIfReady(dev);
         }
-
         applyOrientation(dev);
         layoutCapsules(getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE);
     }
+
+    private void startIfReady(DeviceScanner.Dev dev) {
+        statLine1.setText(dev.label);
+        statLine2.setText(dev.isIso() ? "正在开流…" : "批量传输设备");
+        if (!usbManager.hasPermission(dev.device)) {
+            requestUsbPermission(dev.device);
+        } else {
+            startSession(dev);
+        }
+    }
+
+    private void requestUsbPermission(UsbDevice device) {
+        try {
+            int flags = Build.VERSION.SDK_INT >= 23
+                    ? PendingIntent.FLAG_IMMUTABLE : 0;
+            PendingIntent pi = PendingIntent.getBroadcast(this, 0,
+                    new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()), flags);
+            usbManager.requestPermission(device, pi);
+        } catch (Throwable t) {
+            hint("申请 USB 授权失败");
+        }
+    }
+
+    private void startSession(DeviceScanner.Dev dev) {
+        if (session != null) {
+            return;
+        }
+        sessionDevice = dev.device.getDeviceName();
+
+        renderer = new YuvRenderer();
+        renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
+        renderer.setMirror(Prefs.getBool(this, Prefs.MIRROR, false));
+
+        surface = new GLSurfaceView(this);
+        surface.setEGLContextClientVersion(2);
+        surface.setRenderer(renderer);
+        surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+        videoHost.removeAllViews();
+        videoHost.addView(surface, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        session = new UvcSession(this, dev, new UvcSession.Listener() {
+            @Override
+            public void onFrame(byte[] data, int length, int width, int height) {
+                YuvRenderer r = renderer;
+                GLSurfaceView s = surface;
+                if (r == null || s == null) {
+                    return;
+                }
+                r.pushFrame(data, length, width, height);
+                s.requestRender();
+            }
+
+            @Override
+            public void onStats(final float fps, final int frames, final int drops) {
+                runOnUiThread(() -> {
+                    if (session == null) {
+                        return;
+                    }
+                    statLine1.setText(String.format(java.util.Locale.US, "%.1f FPS · %d×%d",
+                            fps, session.width(), session.height()));
+                    statLine2.setText("延迟 — · 丢帧 " + drops);
+                });
+            }
+
+            @Override
+            public void onState(String message) {
+                runOnUiThread(() -> hint(message));
+            }
+        });
+
+        try {
+            session.start();
+            emptyState.setVisibility(View.GONE);
+            if (session != null) {
+                hint(session.state());
+            }
+        } catch (UvcSession.Failure failure) {
+            String reason = failure.getMessage();
+            stopSession();
+            statLine1.setText("开流失败");
+            statLine2.setText(reason == null ? "" : reason);
+            emptyState.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void stopSession() {
+        if (session != null) {
+            try {
+                session.stop();
+            } catch (Throwable ignored) {
+            }
+            session = null;
+        }
+        sessionDevice = null;
+        videoHost.removeAllViews();
+        surface = null;
+        if (renderer != null) {
+            renderer.release();
+            renderer = null;
+        }
+    }
+
+    private void applyViewPrefs() {
+        if (renderer != null) {
+            renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
+            renderer.setMirror(Prefs.getBool(this, Prefs.MIRROR, false));
+        }
+    }
+
+    // ---------------- 状态与方向 ----------------
 
     /** 内窥镜/摄像头竖屏，采集卡横屏；设置里可手动覆盖。 */
     private void applyOrientation(DeviceScanner.Dev dev) {
@@ -177,6 +316,9 @@ public class MainActivity extends Activity {
     // ---------------- 小工具 ----------------
 
     private void hint(String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
         TextView view = new TextView(this);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(20));

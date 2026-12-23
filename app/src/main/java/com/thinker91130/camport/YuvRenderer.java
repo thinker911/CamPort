@@ -1,0 +1,251 @@
+package com.thinker91130.camport;
+
+import android.opengl.GLES20;
+import android.opengl.GLSurfaceView;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+
+/** YUY2 直接走 GL：Y / UV 两张纹理，着色器里转 RGB，不占解码器。 */
+public final class YuvRenderer implements GLSurfaceView.Renderer {
+
+    private static final String VERTEX_SHADER =
+            "attribute vec2 aPos;\n"
+                    + "varying vec2 vTex;\n"
+                    + "uniform vec2 uScale;\n"
+                    + "uniform mat2 uRot;\n"
+                    + "void main() {\n"
+                    + "  vTex = aPos * 0.5 + 0.5;\n"
+                    + "  gl_Position = vec4(uRot * (aPos * uScale), 0.0, 1.0);\n"
+                    + "}\n";
+
+    private static final String FRAGMENT_SHADER =
+            "precision mediump float;\n"
+                    + "varying vec2 vTex;\n"
+                    + "uniform sampler2D uY;\n"
+                    + "uniform sampler2D uUV;\n"
+                    + "void main() {\n"
+                    + "  float y = texture2D(uY, vTex).r;\n"
+                    + "  vec2 uv = texture2D(uUV, vTex).ra - vec2(0.5);\n"
+                    + "  float r = y + 1.402 * uv.y;\n"
+                    + "  float g = y - 0.344136 * uv.x - 0.714136 * uv.y;\n"
+                    + "  float b = y + 1.772 * uv.x;\n"
+                    + "  gl_FragColor = vec4(r, g, b, 1.0);\n"
+                    + "}\n";
+
+    private final Object lock = new Object();
+    private ByteBuffer yPlane;
+    private ByteBuffer uvPlane;
+    private byte[] yArray;
+    private byte[] uvArray;
+    private boolean dirty;
+    private int width;
+    private int height;
+
+    private volatile int rotation;
+    private volatile boolean mirror;
+
+    private int program;
+    private int aPos;
+    private int uScale;
+    private int uRot;
+    private int uY;
+    private int uUV;
+    private int texY;
+    private int texUV;
+    private FloatBuffer quad;
+
+    private int viewWidth = 1;
+    private int viewHeight = 1;
+
+    public void setRotation(int degrees) {
+        rotation = ((degrees % 360) + 360) % 360;
+    }
+
+    public void setMirror(boolean value) {
+        mirror = value;
+    }
+
+    public void pushFrame(byte[] src, int length, int w, int h) {
+        if (src == null || w <= 0 || h <= 0) {
+            return;
+        }
+        int ySize = w * h;
+        int uvSize = ySize / 2;
+        synchronized (lock) {
+            if (yPlane == null || width != w || height != h) {
+                width = w;
+                height = h;
+                yPlane = ByteBuffer.allocateDirect(ySize).order(ByteOrder.nativeOrder());
+                uvPlane = ByteBuffer.allocateDirect(uvSize).order(ByteOrder.nativeOrder());
+                yArray = new byte[ySize];
+                uvArray = new byte[uvSize];
+            }
+            yPlane.clear();
+            uvPlane.clear();
+            int pairs = ySize / 2;
+            int p = 0;
+            int yp = 0;
+            int up = 0;
+            for (int i = 0; i < pairs && p + 3 < length; i++, p += 4) {
+                yArray[yp++] = src[p];
+                uvArray[up++] = src[p + 1];
+                yArray[yp++] = src[p + 2];
+                uvArray[up++] = src[p + 3];
+            }
+            yPlane.put(yArray, 0, ySize);
+            uvPlane.put(uvArray, 0, uvSize);
+            yPlane.position(0);
+            uvPlane.position(0);
+            dirty = true;
+        }
+    }
+
+    public void release() {
+        if (program != 0) {
+            GLES20.glDeleteProgram(program);
+            program = 0;
+        }
+    }
+
+    @Override
+    public void onSurfaceCreated(javax.microedition.khronos.opengles.GL10 gl,
+                                 javax.microedition.khronos.egl.EGLConfig config) {
+        program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER);
+        aPos = GLES20.glGetAttribLocation(program, "aPos");
+        uScale = GLES20.glGetUniformLocation(program, "uScale");
+        uRot = GLES20.glGetUniformLocation(program, "uRot");
+        uY = GLES20.glGetUniformLocation(program, "uY");
+        uUV = GLES20.glGetUniformLocation(program, "uUV");
+
+        int[] textures = new int[2];
+        GLES20.glGenTextures(2, textures, 0);
+        texY = textures[0];
+        texUV = textures[1];
+        for (int tex : textures) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        }
+
+        float[] vertices = {-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f};
+        quad = ByteBuffer.allocateDirect(vertices.length * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer();
+        quad.put(vertices).position(0);
+
+        GLES20.glClearColor(0f, 0f, 0f, 1f);
+    }
+
+    @Override
+    public void onSurfaceChanged(javax.microedition.khronos.opengles.GL10 gl, int w, int h) {
+        viewWidth = Math.max(1, w);
+        viewHeight = Math.max(1, h);
+        GLES20.glViewport(0, 0, w, h);
+    }
+
+    @Override
+    public void onDrawFrame(javax.microedition.khronos.opengles.GL10 gl) {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        ByteBuffer y = null;
+        ByteBuffer uv = null;
+        int w = 0;
+        int h = 0;
+        synchronized (lock) {
+            if (dirty && yPlane != null) {
+                y = yPlane;
+                uv = uvPlane;
+                w = width;
+                h = height;
+                dirty = false;
+            }
+        }
+        if (y == null) {
+            return;
+        }
+
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
+                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, y);
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texUV);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA, w / 2, h / 2, 0,
+                GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, uv);
+
+        GLES20.glUseProgram(program);
+
+        float iw = w;
+        float ih = h;
+        int rotate = rotation;
+        if (rotate == 90 || rotate == 270) {
+            float swap = iw;
+            iw = ih;
+            ih = swap;
+        }
+        float viewAspect = viewWidth / (float) viewHeight;
+        float imageAspect = iw / ih;
+        float sx = 1f;
+        float sy = 1f;
+        if (imageAspect > viewAspect) {
+            sy = viewAspect / imageAspect;
+        } else {
+            sx = imageAspect / viewAspect;
+        }
+        if (mirror) {
+            sx = -sx;
+        }
+        GLES20.glUniform2f(uScale, sx, sy);
+
+        float[] rot;
+        switch (rotate) {
+            case 90:
+                rot = new float[]{0f, -1f, 1f, 0f};
+                break;
+            case 180:
+                rot = new float[]{-1f, 0f, 0f, -1f};
+                break;
+            case 270:
+                rot = new float[]{0f, 1f, -1f, 0f};
+                break;
+            default:
+                rot = new float[]{1f, 0f, 0f, 1f};
+                break;
+        }
+        GLES20.glUniformMatrix2fv(uRot, 1, false, rot, 0);
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
+        GLES20.glUniform1i(uY, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texUV);
+        GLES20.glUniform1i(uUV, 1);
+
+        GLES20.glEnableVertexAttribArray(aPos);
+        GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quad);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDisableVertexAttribArray(aPos);
+    }
+
+    private static int buildProgram(String vertexSource, String fragmentSource) {
+        int vertex = compile(GLES20.GL_VERTEX_SHADER, vertexSource);
+        int fragment = compile(GLES20.GL_FRAGMENT_SHADER, fragmentSource);
+        int program = GLES20.glCreateProgram();
+        GLES20.glAttachShader(program, vertex);
+        GLES20.glAttachShader(program, fragment);
+        GLES20.glLinkProgram(program);
+        GLES20.glDeleteShader(vertex);
+        GLES20.glDeleteShader(fragment);
+        return program;
+    }
+
+    private static int compile(int type, String source) {
+        int shader = GLES20.glCreateShader(type);
+        GLES20.glShaderSource(shader, source);
+        GLES20.glCompileShader(shader);
+        return shader;
+    }
+}

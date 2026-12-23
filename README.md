@@ -7,7 +7,7 @@
 - **内窥镜**（UVC 等时传输）：默认竖屏全屏显示，适合管路内窥检查。
 - **HDMI 采集卡**（如 MS2130，UVC 批量传输）：默认横屏，胶囊控件旋到右侧竖排。
 
-> 当前版本界面层已完成，视频通路正在接入。实测环境 Xiaomi 25113PN0EC（Android 17 / API 37）。
+> 内窥镜（等时 + YUY2）通路已接通，采集卡（批量 / MJPEG）仍在做。实测环境 Xiaomi 25113PN0EC（Android 17 / API 37）。
 
 ## 界面
 
@@ -23,6 +23,7 @@
 | v0.1.0-probe | 探测版：Camera2 相机列表、USB 设备 / 接口 / 端点、权限状态 |
 | v0.1.1-probe | 修复“USB 设备选择器里没有 CamPort”与插入即崩溃 |
 | v0.2.0 | 界面层落地：全屏播放页、胶囊控件、设置页、设备分类与横竖屏规则、UVC 描述符诊断 |
+| v0.3.0 | 等时通路打通：native usbdevfs 环形 URB、UVC probe/commit、payload 拼帧、YUY2 走 GL 上屏 |
 
 ## 构建
 

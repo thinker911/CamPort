@@ -168,9 +168,12 @@ public class SettingsActivity extends Activity {
     private View orientationCard() {
         LinearLayout card = card();
         int pref = Prefs.getInt(this, Prefs.ORIENTATION, 0);
-        addSegmentRow(card, "显示方向", new String[]{"自动", "竖屏", "横屏"}, pref, index -> {
-            Prefs.setInt(this, Prefs.ORIENTATION, index);
-        }, false);
+        addSegmentRow(card, "显示方向", new String[]{"自动", "竖屏", "横屏"}, pref, index ->
+                Prefs.setInt(this, Prefs.ORIENTATION, index), false);
+
+        int rotation = Prefs.getInt(this, Prefs.ROTATION, 0);
+        addSegmentRow(card, "画面旋转", new String[]{"0°", "90°", "180°", "270°"},
+                rotation / 90, index -> Prefs.setInt(this, Prefs.ROTATION, index * 90), true);
         return card;
     }
 

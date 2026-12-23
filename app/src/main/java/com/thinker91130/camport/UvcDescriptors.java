@@ -227,9 +227,9 @@ public final class UvcDescriptors {
                     return f;
                 }
                 break;
-            case 0x07: // mjpeg frame
-                if (last != null && last.mjpeg && len >= 22) {
-                    addFrame(last, d, i, 22, false);
+            case 0x07: // mjpeg frame（与未压缩同样带 dwMaxVideoFrameBufferSize）
+                if (last != null && last.mjpeg && len >= 26) {
+                    addFrame(last, d, i, 26, true);
                 }
                 break;
             default:

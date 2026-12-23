@@ -198,9 +198,20 @@ public final class DeviceScanner {
             }
         }
 
+        String session = Diag.read(ctx);
+        if (session != null) {
+            sb.append("==== 三、采集日志 ====\n");
+            String[] lines = session.split("\n");
+            int from = Math.max(0, lines.length - 40);
+            for (int k = from; k < lines.length; k++) {
+                sb.append(lines[k]).append('\n');
+            }
+            sb.append('\n');
+        }
+
         String crash = CrashLog.read(ctx);
         if (crash != null) {
-            sb.append("==== 三、上次崩溃 ====\n");
+            sb.append("==== 四、上次崩溃 ====\n");
             int n = 0;
             for (String line : crash.split("\n")) {
                 if (n++ >= 12) {

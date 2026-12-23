@@ -1,0 +1,26 @@
+package com.thinker91130.camport;
+
+/** native 等时采集的 JNI 入口，实现见 cpp/uvc_isoc.c。 */
+public final class UvcIsoc {
+
+    static {
+        System.loadLibrary("camport_uvc");
+    }
+
+    private UvcIsoc() {
+    }
+
+    /**
+     * @return 成功提交的 URB 数量（>0 即已开流），失败返回负数
+     */
+    public static native int start(int fd, int interfaceNumber, int altSetting, int endpoint,
+                                   int maxPacket, int frameCapacity, int numUrbs, int packetsPerUrb);
+
+    /** 取一帧，返回字节数，0 表示还没攒够一帧 */
+    public static native int poll(byte[] out);
+
+    public static native void stop();
+
+    /** {帧数, 错误数, 丢弃数} */
+    public static native int[] stats();
+}
