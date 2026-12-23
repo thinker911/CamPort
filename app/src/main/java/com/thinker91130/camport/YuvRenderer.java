@@ -37,8 +37,10 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
                     + "}\n";
 
     private final Object lock = new Object();
-    private ByteBuffer yPlane;
-    private ByteBuffer uvPlane;
+    private final ByteBuffer[] yPlanes = new ByteBuffer[3];
+    private final ByteBuffer[] uvPlanes = new ByteBuffer[3];
+    private int writeSlot;
+    private int readSlot;
     private byte[] yArray;
     private byte[] uvArray;
     private boolean dirty;
@@ -84,14 +86,18 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         // 4:2:2：每两个像素共用一组 U/V，纵向不压缩，所以 UV 平面是 (w/2) × h，共 ySize 字节
         int uvSize = ySize;
         synchronized (lock) {
-            if (yPlane == null || width != w || height != h) {
+            if (yPlanes[0] == null || width != w || height != h) {
                 width = w;
                 height = h;
-                yPlane = ByteBuffer.allocateDirect(ySize).order(ByteOrder.nativeOrder());
-                uvPlane = ByteBuffer.allocateDirect(uvSize).order(ByteOrder.nativeOrder());
+                for (int i = 0; i < 3; i++) {
+                    yPlanes[i] = ByteBuffer.allocateDirect(ySize).order(ByteOrder.nativeOrder());
+                    uvPlanes[i] = ByteBuffer.allocateDirect(uvSize).order(ByteOrder.nativeOrder());
+                }
                 yArray = new byte[ySize];
                 uvArray = new byte[uvSize];
             }
+            ByteBuffer yPlane = yPlanes[writeSlot];
+            ByteBuffer uvPlane = uvPlanes[writeSlot];
             yPlane.clear();
             uvPlane.clear();
             int pairs = ySize / 2;
@@ -108,6 +114,8 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
             uvPlane.put(uvArray, 0, uvSize);
             yPlane.position(0);
             uvPlane.position(0);
+            readSlot = writeSlot;
+            writeSlot = (writeSlot + 1) % 3;
             dirty = true;
         }
     }
@@ -165,9 +173,9 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         int w = 0;
         int h = 0;
         synchronized (lock) {
-            if (dirty && yPlane != null) {
-                y = yPlane;
-                uv = uvPlane;
+            if (dirty && yPlanes[0] != null) {
+                y = yPlanes[readSlot];
+                uv = uvPlanes[readSlot];
                 w = width;
                 h = height;
                 dirty = false;

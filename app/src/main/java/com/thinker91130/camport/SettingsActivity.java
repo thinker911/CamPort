@@ -185,16 +185,23 @@ public class SettingsActivity extends Activity {
                     Prefs.setInt(this, Prefs.MIRROR_MODE, checked ? -1 : 0);
                     recreate();
                 }, true);
-        if (!auto) {
-            addSwitchRow(card, "左右镜像", "水平翻转画面", Prefs.getBool(this, Prefs.MIRROR_H, false),
-                    (b, checked) -> Prefs.setBool(this, Prefs.MIRROR_H, checked), true);
-            addSwitchRow(card, "上下镜像", "垂直翻转画面", Prefs.getBool(this, Prefs.MIRROR_V, false),
-                    (b, checked) -> Prefs.setBool(this, Prefs.MIRROR_V, checked), true);
+
+        DeviceScanner.Dev dev = DeviceScanner.primary(this);
+        boolean autoH = dev != null && dev.isIso();
+        Switch hs = addSwitchRow(card, "左右镜像",
+                auto ? "自动模式：由设备类型决定，关闭自动后可手动开关" : "水平翻转画面",
+                auto ? autoH : Prefs.getBool(this, Prefs.MIRROR_H, false),
+                (b, checked) -> Prefs.setBool(this, Prefs.MIRROR_H, checked), true);
+        Switch vs = addSwitchRow(card, "上下镜像",
+                auto ? "自动模式：不翻转" : "垂直翻转画面",
+                auto ? false : Prefs.getBool(this, Prefs.MIRROR_V, false),
+                (b, checked) -> Prefs.setBool(this, Prefs.MIRROR_V, checked), true);
+        if (auto) {
+            hs.setEnabled(false);
+            vs.setEnabled(false);
+            hs.setAlpha(0.45f);
+            vs.setAlpha(0.45f);
         }
-        addSwitchRow(card, "时间戳水印", "在截图上叠加时间", Prefs.getBool(this, Prefs.WATERMARK, true),
-                (b, checked) -> Prefs.setBool(this, Prefs.WATERMARK, checked), true);
-        addSwitchRow(card, "自动重连", "连接断开后自动重连", Prefs.getBool(this, Prefs.AUTO_RECONNECT, true),
-                (b, checked) -> Prefs.setBool(this, Prefs.AUTO_RECONNECT, checked), true);
         return card;
     }
 
@@ -286,8 +293,8 @@ public class SettingsActivity extends Activity {
         }
     }
 
-    private void addSwitchRow(LinearLayout card, String title, String desc, boolean checked,
-                              CompoundButton.OnCheckedChangeListener listener, boolean divider) {
+    private Switch addSwitchRow(LinearLayout card, String title, String desc, boolean checked,
+                                CompoundButton.OnCheckedChangeListener listener, boolean divider) {
         if (divider) {
             divider(card);
         }
@@ -319,6 +326,7 @@ public class SettingsActivity extends Activity {
         row.addView(sw);
 
         card.addView(row);
+        return sw;
     }
 
     // ---------------- 动作 ----------------
