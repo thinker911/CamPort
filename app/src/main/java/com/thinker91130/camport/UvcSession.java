@@ -197,7 +197,7 @@ public final class UvcSession {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
 
-        int urbs = bulk ? 8 : 24;
+        int urbs = bulk ? 24 : 32;
         int packets = bulk ? 0 : 16;
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);

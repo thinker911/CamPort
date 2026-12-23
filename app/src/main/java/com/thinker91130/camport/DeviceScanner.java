@@ -222,6 +222,8 @@ public final class DeviceScanner {
                 sb.append(line).append('\n');
             }
         }
+        sb.append("==== 五、显示 ====\n");
+        sb.append(Diag.display()).append('\n');
         return sb.toString();
     }
 

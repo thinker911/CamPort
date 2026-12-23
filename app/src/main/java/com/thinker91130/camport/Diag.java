@@ -16,7 +16,32 @@ public final class Diag {
     private static final String FILE = "session.log";
     private static final long MAX_SIZE = 64 * 1024;
 
+    /* 显示层快照：源尺寸 / 视图尺寸 / 旋转 / 镜像，用来判断“画面不对”出在映射还是采集 */
+    public static volatile int frameW;
+    public static volatile int frameH;
+    public static volatile int viewW;
+    public static volatile int viewH;
+    public static volatile int rotation;
+    public static volatile boolean flipH;
+    public static volatile boolean flipV;
+    public static volatile long frameCount;
+
     private Diag() {
+    }
+
+    public static String display() {
+        String aspect = "—";
+        if (frameW > 0 && frameH > 0 && viewW > 0 && viewH > 0) {
+            float ia = (rotation == 90 || rotation == 270)
+                    ? (float) frameH / frameW : (float) frameW / frameH;
+            float va = (float) viewW / viewH;
+            aspect = String.format(Locale.US, "源 %.3f / 视图 %.3f %s", ia, va,
+                    Math.abs(ia - va) < 0.02f ? "一致" : (ia > va ? "上下留黑边" : "左右留黑边"));
+        }
+        return "源 " + frameW + "x" + frameH + "  视图 " + viewW + "x" + viewH
+                + "\n旋转 " + rotation + "°  左右镜像 " + (flipH ? "开" : "关")
+                + "  上下镜像 " + (flipV ? "开" : "关")
+                + "\n比例 " + aspect + "  已绘帧 " + frameCount;
     }
 
     public static void log(Context ctx, String message) {

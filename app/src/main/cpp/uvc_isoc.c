@@ -333,7 +333,7 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         urbSize = (int) sizeof(struct usbdevfs_urb);
         /* 设备会把 URB 填满、一个传输里可能含多个 payload，
            由 stage 暂存区按 payload 长度切分，这里保持较大缓冲减少取数次数 */
-        bufSize = 32768;
+        bufSize = 131072;
     } else {
         urbSize = (int) (sizeof(struct usbdevfs_urb)
                          + sizeof(struct usbdevfs_iso_packet_desc) * (size_t) packets);

@@ -185,6 +185,15 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
             return;
         }
 
+        Diag.frameW = w;
+        Diag.frameH = h;
+        Diag.viewW = viewWidth;
+        Diag.viewH = viewHeight;
+        Diag.rotation = rotation;
+        Diag.flipH = mirrorH;
+        Diag.flipV = mirrorV;
+        Diag.frameCount++;
+
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
