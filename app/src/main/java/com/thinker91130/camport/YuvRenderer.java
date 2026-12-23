@@ -72,7 +72,8 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
             return;
         }
         int ySize = w * h;
-        int uvSize = ySize / 2;
+        // 4:2:2：每两个像素共用一组 U/V，纵向不压缩，所以 UV 平面是 (w/2) × h，共 ySize 字节
+        int uvSize = ySize;
         synchronized (lock) {
             if (yPlane == null || width != w || height != h) {
                 width = w;
@@ -173,7 +174,7 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
                 GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, y);
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texUV);
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA, w / 2, h / 2, 0,
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA, w / 2, h, 0,
                 GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, uv);
 
         GLES20.glUseProgram(program);

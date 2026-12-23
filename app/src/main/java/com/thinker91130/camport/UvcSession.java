@@ -148,8 +148,14 @@ public final class UvcSession {
         Diag.log(context, "claim ok id=" + streamIf.getId() + " alt="
                 + streamIf.getAlternateSetting());
 
-        int maxPayload = streamEp.getMaxPacketSize();
+        // wMaxPacketSize 的 bit12:11 是每微帧额外的 transaction 数：5120 = 1024 × (1+2) → 实际 3072
+        int rawPacket = streamEp.getMaxPacketSize();
+        int basePacket = rawPacket & 0x7FF;
+        int mult = 1 + ((rawPacket >> 11) & 0x03);
+        int maxPayload = bulk ? rawPacket : basePacket * mult;
         int probePayload = bulk ? Math.max(maxPayload, 16384) : maxPayload;
+        Diag.log(context, "endpoint raw=" + rawPacket + " base=" + basePacket
+                + " mult=" + mult + " payload=" + maxPayload);
         boolean negotiated = negotiate(connection, streamIf.getId(), format.index, frame.index,
                 interval, frameSize, probePayload);
         state = negotiated ? "probe/commit 已提交" : "probe 被拒，仍尝试开流";
