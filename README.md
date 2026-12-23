@@ -24,6 +24,7 @@
 | v0.1.1-probe | 修复“USB 设备选择器里没有 CamPort”与插入即崩溃 |
 | v0.2.0 | 界面层落地：全屏播放页、胶囊控件、设置页、设备分类与横竖屏规则、UVC 描述符诊断 |
 | v0.3.0 | 等时通路打通：native usbdevfs 环形 URB、UVC probe/commit、payload 拼帧、YUY2 走 GL 上屏 |
+| v0.3.1 | 修复开流失败：claim/setInterface 移到 Java 侧 force claim，native 只投 URB；批量端点接入；错误码带回 errno |
 
 ## 构建
 

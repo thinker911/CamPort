@@ -164,7 +164,9 @@ public final class DeviceScanner {
                             .append(" | 已授权 ").append(um.hasPermission(device) ? "是" : "否").append('\n');
                     for (int i = 0; i < device.getInterfaceCount(); i++) {
                         UsbInterface itf = device.getInterface(i);
-                        sb.append("  接口").append(i).append(" class=").append(itf.getInterfaceClass())
+                        sb.append("  接口 id=").append(itf.getId())
+                                .append(" alt=").append(itf.getAlternateSetting())
+                                .append(" class=").append(itf.getInterfaceClass())
                                 .append(" sub=").append(itf.getInterfaceSubclass())
                                 .append(" 端点数=").append(itf.getEndpointCount()).append('\n');
                         for (int e = 0; e < itf.getEndpointCount(); e++) {

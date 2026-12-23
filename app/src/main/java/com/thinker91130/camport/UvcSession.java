@@ -1,6 +1,7 @@
 package com.thinker91130.camport;
 
 import android.content.Context;
+import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
@@ -9,11 +10,9 @@ import android.hardware.usb.UsbManager;
 import android.os.SystemClock;
 import android.util.Log;
 
-import java.util.List;
-
 /**
- * UVC 会话：解析描述符 → 选格式与帧 → probe/commit → 交给 native 开流 → 攒帧回调。
- * 目前只走 YUY2（等时或批量），MJPEG 尚未接解码。
+ * UVC 会话：解析描述符 → 选格式与帧 → claim + probe/commit + setInterface → native 投 URB → 攒帧回调。
+ * 接口的 claim / setInterface 走 Java（force claim 才能顶掉内核驱动），native 只负责 URB 收发。
  */
 public final class UvcSession {
 
@@ -27,11 +26,19 @@ public final class UvcSession {
         void onState(String message);
     }
 
+    public static final class Failure extends Exception {
+        Failure(String message) {
+            super(message);
+        }
+    }
+
     private final Context context;
     private final DeviceScanner.Dev target;
     private final Listener listener;
 
     private UsbDeviceConnection connection;
+    private UsbInterface streamInterface;
+    private UsbInterface altZeroInterface;
     private Thread worker;
     private volatile boolean running;
     private int width;
@@ -54,13 +61,6 @@ public final class UvcSession {
 
     public String state() {
         return state;
-    }
-
-    /** 开流失败时给出原因，便于界面提示。 */
-    public static final class Failure extends Exception {
-        Failure(String message) {
-            super(message);
-        }
     }
 
     private Failure fail(String message) {
@@ -90,8 +90,8 @@ public final class UvcSession {
                 if ((ep.getAddress() & 0x80) == 0) {
                     continue;
                 }
-                if (ep.getType() == android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_ISOC
-                        || ep.getType() == android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC
+                        || ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
                     streamIf = itf;
                     streamEp = ep;
                     break;
@@ -101,6 +101,7 @@ public final class UvcSession {
         if (streamIf == null || streamEp == null) {
             throw fail("没有可用的视频流端点");
         }
+        boolean bulk = streamEp.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK;
 
         byte[] raw = UvcDescriptors.readConfig(manager, device);
         UvcDescriptors.Info info = UvcDescriptors.parse(raw);
@@ -122,42 +123,60 @@ public final class UvcSession {
             throw fail("设备只提供 MJPEG，解码尚未实现");
         }
 
-        UvcDescriptors.Frame frame = pickFrame(format);
+        UvcDescriptors.Frame frame = pickFrame(format, bulk);
         if (frame == null) {
             throw fail("没有匹配的画面尺寸");
         }
-
         int interval = pickInterval(frame);
         width = frame.width;
         height = frame.height;
         int frameSize = width * height * 2;
 
+        Diag.log(context, "pick format=" + format.index + (format.mjpeg ? " MJPEG" : " YUY2")
+                + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval);
+
         connection = manager.openDevice(device);
         if (connection == null) {
             throw fail("打开设备失败");
         }
-
-        Diag.log(context, "pick format=" + format.index + (format.mjpeg ? " MJPEG" : " YUY2")
-                + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval);
+        if (!connection.claimInterface(streamIf, true)) {
+            throw fail("claim 接口失败（id=" + streamIf.getId() + " alt="
+                    + streamIf.getAlternateSetting() + "）");
+        }
+        streamInterface = streamIf;
+        altZeroInterface = findAltZero(device, streamIf.getId());
+        Diag.log(context, "claim ok id=" + streamIf.getId() + " alt="
+                + streamIf.getAlternateSetting());
 
         int maxPayload = streamEp.getMaxPacketSize();
+        int probePayload = bulk ? Math.max(maxPayload, 16384) : maxPayload;
         boolean negotiated = negotiate(connection, streamIf.getId(), format.index, frame.index,
-                interval, frameSize, maxPayload);
-        state = negotiated ? "probe 已提交" : "probe 被拒，仍尝试开流";
+                interval, frameSize, probePayload);
+        state = negotiated ? "probe/commit 已提交" : "probe 被拒，仍尝试开流";
 
-        int urbs = 12;
-        int packets = 8;
-        int started = UvcIsoc.start(connection.getFileDescriptor(), streamIf.getId(),
-                streamIf.getAlternateSetting(), streamEp.getAddress(), maxPayload,
-                frameSize, urbs, packets);
-        if (started <= 0) {
-            close();
-            throw fail("native 开流失败（" + started + "）");
+        if (connection.setInterface(streamIf)) {
+            Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " ok");
+        } else {
+            Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
-        Diag.log(context, "started urbs=" + started + " iface=" + streamIf.getId() + " alt="
+
+        int urbs = bulk ? 8 : 12;
+        int packets = bulk ? 0 : 8;
+        int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
+                maxPayload, frameSize, urbs, packets, bulk);
+        if (started <= 0) {
+            String err = safeLastError();
+            if (!err.isEmpty()) {
+                Diag.log(context, "native err " + err);
+            }
+            close();
+            throw fail("native 开流失败（" + started + "）" + (err.isEmpty() ? "" : " " + err));
+        }
+
+        Diag.log(context, "started urbs=" + started + " id=" + streamIf.getId() + " alt="
                 + streamIf.getAlternateSetting() + " ep=0x"
                 + Integer.toHexString(streamEp.getAddress()) + " maxPacket=" + maxPayload
-                + " frameCap=" + frameSize);
+                + " bulk=" + bulk + " frameCap=" + frameSize);
         Log.i(TAG, "stream started urbs=" + started + " " + width + "x" + height
                 + " interval=" + interval);
 
@@ -176,7 +195,21 @@ public final class UvcSession {
             } catch (InterruptedException ignored) {
             }
         }
-        UvcIsoc.stop();
+        try {
+            UvcIsoc.stop();
+        } catch (Throwable ignored) {
+        }
+        if (connection != null && streamInterface != null) {
+            try {
+                if (altZeroInterface != null) {
+                    connection.setInterface(altZeroInterface);
+                }
+                connection.releaseInterface(streamInterface);
+            } catch (Throwable ignored) {
+            }
+        }
+        streamInterface = null;
+        altZeroInterface = null;
         close();
     }
 
@@ -190,15 +223,36 @@ public final class UvcSession {
         }
     }
 
-    private UvcDescriptors.Frame pickFrame(UvcDescriptors.Format format) {
+    private static UsbInterface findAltZero(UsbDevice device, int id) {
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface itf = device.getInterface(i);
+            if (itf.getId() == id && itf.getAlternateSetting() == 0) {
+                return itf;
+            }
+        }
+        return null;
+    }
+
+    private static String safeLastError() {
+        try {
+            String value = UvcIsoc.lastError();
+            return value == null ? "" : value;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private UvcDescriptors.Frame pickFrame(UvcDescriptors.Format format, boolean bulk) {
         UvcDescriptors.Frame best = null;
         int bestScore = Integer.MAX_VALUE;
+        long targetArea = bulk ? 1920L * 1080L : 640L * 480L;
+        long maxArea = bulk ? 1920L * 1080L : 1280L * 720L;
         for (UvcDescriptors.Frame f : format.frames) {
             long area = (long) f.width * f.height;
-            if (area > 1920L * 1080L) {
+            if (area > maxArea) {
                 continue;
             }
-            int score = (int) Math.abs(area - 640L * 480L);
+            int score = (int) Math.abs(area - targetArea);
             if (score < bestScore) {
                 bestScore = score;
                 best = f;
@@ -229,14 +283,12 @@ public final class UvcSession {
 
         boolean ok = control(conn, 0x21, 0x01, 0x0100, iface, probe);
         byte[] reply = new byte[26];
-        if (controlRead(conn, 0xA1, 0x81, 0x0100, iface, reply)) {
-            Log.i(TAG, "probe cur frame=" + (reply[3] & 0xFF)
-                    + " interval=" + getInt(reply, 4) + " maxFrame=" + getInt(reply, 18)
-                    + " maxPayload=" + getInt(reply, 22));
+        boolean read = controlRead(conn, 0xA1, 0x81, 0x0100, iface, reply);
+        if (read) {
             System.arraycopy(reply, 0, probe, 0, 26);
         }
         boolean committed = control(conn, 0x21, 0x01, 0x0200, iface, probe);
-        Diag.log(context, "probe set=" + ok + " commit=" + committed
+        Diag.log(context, "probe set=" + ok + " get=" + read + " commit=" + committed
                 + " replyFrame=" + (reply[3] & 0xFF) + " replyInterval=" + getInt(reply, 4)
                 + " replyMaxFrame=" + getInt(reply, 18) + " replyMaxPayload=" + getInt(reply, 22));
         return ok && committed;
@@ -248,7 +300,7 @@ public final class UvcSession {
             int r = conn.controlTransfer(requestType, request, value, index, data, data.length, 1000);
             return r >= 0;
         } catch (Throwable t) {
-            Log.w(TAG, "control failed " + t);
+            Diag.log(context, "control 异常 " + t);
             return false;
         }
     }
@@ -259,7 +311,7 @@ public final class UvcSession {
             int r = conn.controlTransfer(requestType, request, value, index, data, data.length, 1000);
             return r > 0;
         } catch (Throwable t) {
-            Log.w(TAG, "control read failed " + t);
+            Diag.log(context, "control 读异常 " + t);
             return false;
         }
     }
@@ -281,7 +333,6 @@ public final class UvcSession {
         int frames = 0;
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
-        int lastReported = 0;
         while (running) {
             int n = UvcIsoc.poll(buffer);
             if (n <= 0) {

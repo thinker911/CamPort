@@ -44,6 +44,13 @@ typedef struct {
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
+static char g_lastError[256];
+
+static void set_error(const char *where) {
+    int e = errno;
+    snprintf(g_lastError, sizeof(g_lastError), "%s: %s (%d)", where, strerror(e), e);
+}
+
 
 /* 一帧拼好后交给 Java：ready 缓冲被整体替换 */
 static void publish_frame(uvc_t *c) {
@@ -181,13 +188,6 @@ static void release_ctx(uvc_t *c) {
         while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
             /* 排空 */
         }
-        struct usbdevfs_setinterface si;
-        si.interface = (unsigned int) c->iface;
-        si.altsetting = 0;
-        ioctl(c->fd, USBDEVFS_SETINTERFACE, &si);
-        int iface = c->iface;
-        ioctl(c->fd, USBDEVFS_RELEASEINTERFACE, &iface);
-
         for (int i = 0; i < c->numUrbs; i++) {
             free(c->urbs[i]);
             free(c->buffers[i]);
@@ -205,9 +205,9 @@ static void release_ctx(uvc_t *c) {
 
 JNIEXPORT jint JNICALL
 Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
-                                            jint fd, jint iface, jint alt, jint ep,
-                                            jint maxPacket, jint frameCap,
-                                            jint numUrbs, jint packets) {
+                                            jint fd, jint ep, jint maxPacket,
+                                            jint frameCap, jint numUrbs, jint packets,
+                                            jboolean bulk) {
     (void) env;
     (void) clz;
     if (g_ctx != NULL) {
@@ -218,31 +218,13 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         return -2;
     }
 
-    int ifaceNum = iface;
-    if (ioctl(fd, USBDEVFS_CLAIMINTERFACE, &ifaceNum) < 0) {
-        LOGE("claim iface %d failed: %s", iface, strerror(errno));
-        return -3;
-    }
-
-    struct usbdevfs_setinterface si;
-    si.interface = (unsigned int) iface;
-    si.altsetting = (unsigned int) alt;
-    if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) < 0) {
-        LOGE("set alt %d failed: %s", alt, strerror(errno));
-        ioctl(fd, USBDEVFS_RELEASEINTERFACE, &ifaceNum);
-        return -4;
-    }
-
     uvc_t *c = (uvc_t *) calloc(1, sizeof(uvc_t));
     if (c == NULL) {
-        ioctl(fd, USBDEVFS_RELEASEINTERFACE, &ifaceNum);
         return -5;
     }
     pthread_mutex_init(&c->lock, NULL);
     c->mutexReady = 1;
     c->fd = fd;
-    c->iface = iface;
-    c->alt = alt;
     c->ep = ep;
     c->maxPacket = maxPacket;
     c->numUrbs = numUrbs > 0 ? numUrbs : 8;
@@ -258,9 +240,18 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     }
 
 
-    int urbSize = (int) (sizeof(struct usbdevfs_urb)
+    int urbSize;
+    int bufSize;
+    if (bulk) {
+        c->packets = 0;
+        urbSize = (int) sizeof(struct usbdevfs_urb);
+        bufSize = 32768;
+        c->frameCap = frameCap;
+    } else {
+        urbSize = (int) (sizeof(struct usbdevfs_urb)
                          + sizeof(struct usbdevfs_iso_packet_desc) * (size_t) c->packets);
-    int bufSize = c->maxPacket * c->packets;
+        bufSize = c->maxPacket * c->packets;
+    }
     int submitted = 0;
     for (int i = 0; i < c->numUrbs; i++) {
         struct usbdevfs_urb *u = (struct usbdevfs_urb *) calloc(1, (size_t) urbSize);
@@ -270,18 +261,27 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
             free(buf);
             break;
         }
-        u->type = USBDEVFS_URB_TYPE_ISO;
-        u->endpoint = (unsigned char) ep;
-        u->flags = USBDEVFS_URB_ISO_ASAP;
-        u->buffer = buf;
-        u->buffer_length = (unsigned int) bufSize;
-        u->number_of_packets = c->packets;
-        for (int k = 0; k < c->packets; k++) {
-            u->iso_frame_desc[k].length = (unsigned int) c->maxPacket;
+        if (bulk) {
+            u->type = USBDEVFS_URB_TYPE_BULK;
+            u->endpoint = (unsigned char) ep;
+            u->buffer = buf;
+            u->buffer_length = (unsigned int) bufSize;
+            u->number_of_packets = 0;
+        } else {
+            u->type = USBDEVFS_URB_TYPE_ISO;
+            u->endpoint = (unsigned char) ep;
+            u->flags = USBDEVFS_URB_ISO_ASAP;
+            u->buffer = buf;
+            u->buffer_length = (unsigned int) bufSize;
+            u->number_of_packets = c->packets;
+            for (int k = 0; k < c->packets; k++) {
+                u->iso_frame_desc[k].length = (unsigned int) c->maxPacket;
+            }
         }
         c->urbs[i] = u;
         c->buffers[i] = buf;
         if (ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) {
+            set_error("submit urb");
             LOGE("submit urb %d failed: %s", i, strerror(errno));
             c->errors++;
             continue;
@@ -301,7 +301,7 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     }
     c->threadStarted = 1;
     g_ctx = c;
-    LOGI("started iface=%d alt=%d ep=0x%02x packet=%d urbs=%d", iface, alt, ep, maxPacket, submitted);
+    LOGI("started ep=0x%02x packet=%d urbs=%d bulk=%d", ep, maxPacket, submitted, (int) bulk);
     return submitted;
 }
 
@@ -349,4 +349,13 @@ Java_com_thinker91130_camport_UvcIsoc_stop(JNIEnv *env, jclass clz) {
     g_ctx = NULL;
     LOGI("stopping, frames=%d errors=%d drops=%d", c->frames, c->errors, c->drops);
     release_ctx(c);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_thinker91130_camport_UvcIsoc_lastError(JNIEnv *env, jclass clz) {
+    (void) clz;
+    if (g_lastError[0] == '\0') {
+        return (*env)->NewStringUTF(env, "");
+    }
+    return (*env)->NewStringUTF(env, g_lastError);
 }

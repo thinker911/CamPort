@@ -138,11 +138,12 @@ public final class UvcDescriptors {
                 if (curClass == 14 && curSub == 1) {
                     info.vcInterface = number;
                 } else if (curClass == 14 && curSub == 2) {
-                    if (numEp > 0 && info.vsInterface < 0) {
+                    if (numEp > 0) {
                         info.vsInterface = number;
                         info.vsAlt = alt;
                     } else if (info.vsInterface < 0) {
                         info.vsInterface = number;
+                        info.vsAlt = alt;
                     }
                 }
             } else if (type == 0x05 && len >= 7) {
