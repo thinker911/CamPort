@@ -168,8 +168,10 @@ public class SettingsActivity extends Activity {
         LinearLayout card = card();
         addSwitchRow(card, "录像", "启动录像功能", Prefs.getBool(this, Prefs.RECORD, false),
                 (b, checked) -> Prefs.setBool(this, Prefs.RECORD, checked), false);
-        addSwitchRow(card, "镜像画面", "水平镜像画面", Prefs.getBool(this, Prefs.MIRROR, false),
-                (b, checked) -> Prefs.setBool(this, Prefs.MIRROR, checked), true);
+        int mirrorMode = Prefs.getInt(this, Prefs.MIRROR_MODE, -1);
+        addSegmentRow(card, "镜像画面", new String[]{"自动", "关", "开"},
+                mirrorMode == 0 ? 1 : mirrorMode == 1 ? 2 : 0,
+                index -> Prefs.setInt(this, Prefs.MIRROR_MODE, index == 1 ? 0 : index == 2 ? 1 : -1), true);
         addSwitchRow(card, "时间戳水印", "在截图上叠加时间", Prefs.getBool(this, Prefs.WATERMARK, true),
                 (b, checked) -> Prefs.setBool(this, Prefs.WATERMARK, checked), true);
         addSwitchRow(card, "自动重连", "连接断开后自动重连", Prefs.getBool(this, Prefs.AUTO_RECONNECT, true),

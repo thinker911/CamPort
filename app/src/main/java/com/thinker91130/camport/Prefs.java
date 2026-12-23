@@ -13,6 +13,7 @@ public final class Prefs {
     public static final String FORMAT = "format";             // MJPEG YUY2
     public static final String RECORD = "record";
     public static final String MIRROR = "mirror";
+    public static final String MIRROR_MODE = "mirror_mode";   // -1 自动 0 关 1 开
     public static final String ROTATION = "rotation";   // 0 90 180 270
     public static final String WATERMARK = "watermark";
     public static final String AUTO_RECONNECT = "auto_reconnect";
