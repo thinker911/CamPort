@@ -14,7 +14,7 @@ public final class UvcIsoc {
      * @return 成功提交的 URB 数量（>0 即已开流），失败返回负数
      */
     public static native int start(int fd, int endpoint, int maxPacket, int frameCapacity,
-                                   int numUrbs, int packetsPerUrb, boolean bulk);
+                                   int numUrbs, int packetsPerUrb, int bulkPayload, boolean bulk);
 
     /** 取一帧，返回字节数，0 表示还没攒够一帧 */
     public static native int poll(byte[] out);

@@ -114,7 +114,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        stopSession();
+        /* 只在真正销毁时断流：切到设置页或别的 App 再回来要保持画面 */
+        if (isFinishing()) {
+            stopSession();
+        }
     }
 
     @Override

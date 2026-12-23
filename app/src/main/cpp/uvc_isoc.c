@@ -43,6 +43,7 @@ typedef struct {
     int errors;
     int drops;
     int aligned;
+    int bulkPayload;
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -239,7 +240,13 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
     int bufSize;
     if (c->bulk) {
         urbSize = (int) sizeof(struct usbdevfs_urb);
-        bufSize = 32768;
+        /* 缓冲正好一个 payload：设备会把 URB 填满，缓冲过大就会在一个 URB 里塞进
+           两个 payload，第二个的 2 字节头会被当成像素数据，画面整体错位 */
+        if (c->bulkPayload >= 512 && c->bulkPayload <= 65534) {
+            bufSize = c->bulkPayload + 2;
+        } else {
+            bufSize = 32768;
+        }
     } else {
         urbSize = (int) (sizeof(struct usbdevfs_urb)
                          + sizeof(struct usbdevfs_iso_packet_desc) * (size_t) packets);
@@ -305,7 +312,7 @@ JNIEXPORT jint JNICALL
 Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
                                             jint fd, jint ep, jint maxPacket,
                                             jint frameCap, jint numUrbs, jint packets,
-                                            jboolean bulk) {
+                                            jint bulkPayload, jboolean bulk) {
     (void) env;
     (void) clz;
     if (g_ctx != NULL) {
@@ -330,6 +337,7 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     c->maxPacket = maxPacket;
     c->frameCap = frameCap;
     c->bulk = bulk ? 1 : 0;
+    c->bulkPayload = bulkPayload;
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
     if (c->pending == NULL || c->ready == NULL) {

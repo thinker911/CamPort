@@ -117,7 +117,16 @@ public final class UvcSession {
             throw fail("打开设备失败");
         }
 
-        byte[] raw = UvcDescriptors.readConfig(connection);
+        byte[] raw = null;
+        for (int attempt = 0; attempt < 3 && (raw == null || raw.length < 9); attempt++) {
+            raw = UvcDescriptors.readConfig(connection);
+            if (raw == null || raw.length < 9) {
+                try {
+                    Thread.sleep(120);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }
         UvcDescriptors.Info info = UvcDescriptors.parse(raw);
         Diag.log(context, "vs=" + info.vsInterface + " alt=" + info.vsAlt + " ep=0x"
                 + Integer.toHexString(info.endpointAddress) + " formats=" + info.formats.size()
@@ -179,7 +188,7 @@ public final class UvcSession {
         int urbs = bulk ? 8 : 12;
         int packets = bulk ? 0 : 8;
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
-                maxPayload, frameSize, urbs, packets, bulk);
+                maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
         if (started <= 0) {
             String err = safeLastError();
             if (!err.isEmpty()) {
@@ -287,6 +296,8 @@ public final class UvcSession {
     }
 
     /** UVC probe/commit，结构 26 字节（UVC 1.0/1.1 到 dwMaxPayloadTransferSize）。 */
+    private int negotiatedPayload;
+
     private boolean negotiate(UsbDeviceConnection conn, int iface, int formatIndex, int frameIndex,
                               int interval, int frameSize, int maxPayload) {
         byte[] probe = new byte[26];
@@ -304,6 +315,10 @@ public final class UvcSession {
             System.arraycopy(reply, 0, probe, 0, 26);
         }
         boolean committed = control(conn, 0x21, 0x01, 0x0200, iface, probe);
+        int replyPayload = getInt(reply, 22);
+        if (replyPayload > 0) {
+            negotiatedPayload = replyPayload;
+        }
         Diag.log(context, "probe set=" + ok + " get=" + read + " commit=" + committed
                 + " replyFrame=" + (reply[3] & 0xFF) + " replyInterval=" + getInt(reply, 4)
                 + " replyMaxFrame=" + getInt(reply, 18) + " replyMaxPayload=" + getInt(reply, 22));
@@ -369,6 +384,7 @@ public final class UvcSession {
                 int[] st = UvcIsoc.stats();
                 Diag.log(context, "frames=" + frames + " nativeFrames=" + (st == null ? -1 : st[0])
                         + " errors=" + (st == null ? -1 : st[1])
+                        + " drops=" + (st == null ? -1 : st[2])
                         + " xfer=" + (st == null ? -1 : st[3]) + "/" + (st == null ? -1 : st[4])
                         + "/" + (st == null ? -1 : st[5]));
             }
