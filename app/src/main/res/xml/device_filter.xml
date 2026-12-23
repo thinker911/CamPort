@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 标准 UVC 视频类设备 -->
+    <usb-device class="14" />
+    <!-- 复合设备（视频+音频），设备级类为 239/2/1 -->
+    <usb-device class="239" subclass="2" protocol="1" />
+</resources>

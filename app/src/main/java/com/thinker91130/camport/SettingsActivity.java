@@ -1,0 +1,316 @@
+package com.thinker91130.camport;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.CompoundButton;
+import android.widget.ImageButton;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import java.util.function.IntConsumer;
+
+public class SettingsActivity extends Activity {
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF0B1013);
+        root.addView(header());
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(4), dp(16), dp(24));
+        scroll.addView(content, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        content.addView(infoCard());
+        content.addView(qualityCard());
+        content.addView(switchCard());
+        content.addView(orientationCard());
+        content.addView(footer());
+
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+    }
+
+    // ---------------- 结构 ----------------
+
+    private View header() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(8), dp(10), dp(16), dp(10));
+
+        ImageButton back = new ImageButton(this);
+        back.setImageResource(R.drawable.ic_back);
+        back.setBackground(null);
+        back.setPadding(dp(11), dp(11), dp(11), dp(11));
+        back.setOnClickListener(v -> finish());
+        bar.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        TextView title = new TextView(this);
+        title.setText("设置");
+        title.setTextColor(0xFFE6EDF3);
+        title.setTextSize(18f);
+        title.setTypeface(title.getTypeface(), android.graphics.Typeface.BOLD);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.leftMargin = dp(4);
+        bar.addView(title, tp);
+        return bar;
+    }
+
+    private LinearLayout card() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundResource(R.drawable.bg_card);
+        card.setPadding(0, dp(4), 0, dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(16);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private LinearLayout row() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        row.setMinimumHeight(dp(48));
+        return row;
+    }
+
+    private void divider(LinearLayout card) {
+        View line = new View(this);
+        line.setBackgroundColor(0x12FFFFFF);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        lp.leftMargin = dp(16);
+        card.addView(line, lp);
+    }
+
+    // ---------------- 卡片 ----------------
+
+    private View infoCard() {
+        LinearLayout card = card();
+        DeviceScanner.Dev dev = DeviceScanner.primary(this);
+
+        addInfo(card, "视频设备", dev == null ? "未连接" : dev.label, false);
+        addInfo(card, "格式", Prefs.getString(this, Prefs.FORMAT, "MJPEG"), true);
+        addInfo(card, "实时帧率", "—", true);
+        addInfo(card, "渲染耗时", "—", true);
+        addInfo(card, "分辨率", "—", true);
+        return card;
+    }
+
+    private void addInfo(LinearLayout card, String label, String value, boolean divider) {
+        if (divider) {
+            divider(card);
+        }
+        LinearLayout row = row();
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextColor(0xFF8A97A3);
+        l.setTextSize(13f);
+        row.addView(l, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTextColor(0xFFE6EDF3);
+        v.setTextSize(13f);
+        row.addView(v);
+        card.addView(row);
+    }
+
+    private View qualityCard() {
+        LinearLayout card = card();
+
+        int fps = Prefs.getInt(this, Prefs.FPS, 30);
+        addSegmentRow(card, "帧速率", new String[]{"30", "60"},
+                fps >= 60 ? 1 : 0, index -> Prefs.setInt(this, Prefs.FPS, index == 1 ? 60 : 30), false);
+
+        String format = Prefs.getString(this, Prefs.FORMAT, "MJPEG");
+        addSegmentRow(card, "格式", new String[]{"MJPEG", "YUY2"},
+                "YUY2".equalsIgnoreCase(format) ? 1 : 0,
+                index -> Prefs.setString(this, Prefs.FORMAT, index == 1 ? "YUY2" : "MJPEG"), true);
+        return card;
+    }
+
+    private View switchCard() {
+        LinearLayout card = card();
+        addSwitchRow(card, "录像", "启动录像功能", Prefs.getBool(this, Prefs.RECORD, false),
+                (b, checked) -> Prefs.setBool(this, Prefs.RECORD, checked), false);
+        addSwitchRow(card, "镜像画面", "水平镜像画面", Prefs.getBool(this, Prefs.MIRROR, false),
+                (b, checked) -> Prefs.setBool(this, Prefs.MIRROR, checked), true);
+        addSwitchRow(card, "时间戳水印", "在截图上叠加时间", Prefs.getBool(this, Prefs.WATERMARK, true),
+                (b, checked) -> Prefs.setBool(this, Prefs.WATERMARK, checked), true);
+        addSwitchRow(card, "自动重连", "连接断开后自动重连", Prefs.getBool(this, Prefs.AUTO_RECONNECT, true),
+                (b, checked) -> Prefs.setBool(this, Prefs.AUTO_RECONNECT, checked), true);
+        return card;
+    }
+
+    private View orientationCard() {
+        LinearLayout card = card();
+        int pref = Prefs.getInt(this, Prefs.ORIENTATION, 0);
+        addSegmentRow(card, "显示方向", new String[]{"自动", "竖屏", "横屏"}, pref, index -> {
+            Prefs.setInt(this, Prefs.ORIENTATION, index);
+        }, false);
+        return card;
+    }
+
+    private View footer() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER);
+        bar.setPadding(0, dp(8), 0, 0);
+
+        bar.addView(footerButton("导出诊断信息", v -> exportReport()));
+        return bar;
+    }
+
+    private TextView footerButton(String text, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFF35C6D4);
+        tv.setTextSize(13f);
+        tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+        tv.setOnClickListener(listener);
+        return tv;
+    }
+
+    // ---------------- 行 ----------------
+
+    private void addSegmentRow(LinearLayout card, String title, String[] options, int selected,
+                               IntConsumer onChange, boolean divider) {
+        if (divider) {
+            divider(card);
+        }
+        LinearLayout row = row();
+
+        TextView label = new TextView(this);
+        label.setText(title);
+        label.setTextColor(0xFFE6EDF3);
+        label.setTextSize(13f);
+        row.addView(label, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackgroundResource(R.drawable.bg_seg_track);
+        track.setPadding(dp(3), dp(3), dp(3), dp(3));
+
+        final int[] current = {selected};
+        for (int i = 0; i < options.length; i++) {
+            final int index = i;
+            TextView item = new TextView(this);
+            item.setText(options[i]);
+            item.setTextSize(12f);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(dp(14), dp(5), dp(14), dp(5));
+            applySegmentState(item, index == current[0]);
+            item.setOnClickListener(v -> {
+                current[0] = index;
+                for (int k = 0; k < track.getChildCount(); k++) {
+                    applySegmentState((TextView) track.getChildAt(k), k == index);
+                }
+                onChange.accept(index);
+            });
+            track.addView(item);
+        }
+
+        row.addView(track);
+        card.addView(row);
+    }
+
+    private void applySegmentState(TextView item, boolean selected) {
+        if (selected) {
+            item.setBackgroundResource(R.drawable.bg_seg_thumb);
+            item.setTextColor(0xFF0B1013);
+            item.setTypeface(item.getTypeface(), android.graphics.Typeface.BOLD);
+        } else {
+            item.setBackground(null);
+            item.setTextColor(0xFF8A97A3);
+            item.setTypeface(android.graphics.Typeface.DEFAULT);
+        }
+    }
+
+    private void addSwitchRow(LinearLayout card, String title, String desc, boolean checked,
+                              CompoundButton.OnCheckedChangeListener listener, boolean divider) {
+        if (divider) {
+            divider(card);
+        }
+        LinearLayout row = row();
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(0xFFE6EDF3);
+        t.setTextSize(13f);
+        texts.addView(t);
+
+        TextView d = new TextView(this);
+        d.setText(desc);
+        d.setTextColor(0xFF8A97A3);
+        d.setTextSize(11f);
+        LinearLayout.LayoutParams dp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dp.topMargin = dp(3);
+        texts.addView(d, dp);
+
+        row.addView(texts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch sw = new Switch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener(listener);
+        row.addView(sw);
+
+        card.addView(row);
+    }
+
+    // ---------------- 动作 ----------------
+
+    private void exportReport() {
+        try {
+            String report = DeviceScanner.buildReport(this);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_SUBJECT, "CamPort 诊断报告");
+            send.putExtra(Intent.EXTRA_TEXT, report);
+            startActivity(Intent.createChooser(send, "导出诊断报告"));
+        } catch (Throwable t) {
+            new AlertDialog.Builder(this)
+                    .setTitle("导出失败")
+                    .setMessage(String.valueOf(t))
+                    .setPositiveButton("好", null)
+                    .show();
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(getResources().getDisplayMetrics().density * value);
+    }
+
+    @SuppressWarnings("unused")
+    private float sp(float value) {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value,
+                getResources().getDisplayMetrics());
+    }
+}
