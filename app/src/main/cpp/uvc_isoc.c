@@ -48,6 +48,7 @@ typedef struct {
     int stageLen;
     int stageCap;
     int pktErr;
+    int strictEof;
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -92,6 +93,9 @@ static void push_bytes(uvc_t *c, const unsigned char *p, int n) {
             n -= take;
         }
         if (c->pendingLen >= c->frameCap) {
+            if (c->strictEof) {
+                break;   /* 等 EOF 确认帧尾，多余字节丢弃 */
+            }
             publish_frame(c);
         } else {
             break;
@@ -126,9 +130,12 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
         if (c->pendingLen == c->frameCap) {
             publish_frame(c);
         } else if (c->pendingLen > 0) {
+            /* 字节数不对说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
             c->drops++;
             c->pendingLen = 0;
         }
+    } else if (!c->strictEof && c->pendingLen >= c->frameCap) {
+        publish_frame(c);
     }
 }
 
@@ -421,6 +428,7 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     c->bulkPayload = bulkPayload;
     /* 批量端点可靠且有序：开局即认为已对齐，避免一直等 EOF 导致迟迟不出帧 */
     c->aligned = c->bulk ? 1 : 0;
+    c->strictEof = c->bulk ? 0 : 1;
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
     if (c->pending == NULL || c->ready == NULL) {

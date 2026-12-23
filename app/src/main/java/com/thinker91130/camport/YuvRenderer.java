@@ -16,7 +16,7 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
                     + "uniform vec2 uScale;\n"
                     + "uniform mat2 uRot;\n"
                     + "void main() {\n"
-                    + "  vTex = aPos * 0.5 + 0.5;\n"
+                    + "  vTex = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);\n"
                     + "  gl_Position = vec4(uRot * (aPos * uScale), 0.0, 1.0);\n"
                     + "}\n";
 
