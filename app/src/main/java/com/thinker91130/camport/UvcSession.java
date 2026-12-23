@@ -368,7 +368,9 @@ public final class UvcSession {
                 lastDiag = now;
                 int[] st = UvcIsoc.stats();
                 Diag.log(context, "frames=" + frames + " nativeFrames=" + (st == null ? -1 : st[0])
-                        + " errors=" + (st == null ? -1 : st[1]));
+                        + " errors=" + (st == null ? -1 : st[1])
+                        + " xfer=" + (st == null ? -1 : st[3]) + "/" + (st == null ? -1 : st[4])
+                        + "/" + (st == null ? -1 : st[5]));
             }
             if (now - windowStart >= 500) {
                 float fps = windowFrames * 1000f / (now - windowStart);

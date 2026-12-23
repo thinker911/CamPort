@@ -42,6 +42,10 @@ typedef struct {
     int frames;
     int errors;
     int drops;
+    int aligned;
+    int xferCount;
+    long long xferSum;
+    int xferMax;
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -68,7 +72,9 @@ static void publish_frame(uvc_t *c) {
     c->pendingLen = 0;
 }
 
-/* UVC 1.0/1.1 payload header：2 字节，bit0 FID，bit1 EOF；一个包按一个 payload 处理 */
+/* UVC 1.0/1.1 payload header：2 字节，bit0 FID，bit1 EOF。
+   定长 YUY2 帧：先等 FID 跳变把起点对齐到帧首，再按字节连续累积，
+   只有攒满整帧才发布；不足一帧的残片一律丢弃，避免把半截帧推给渲染器造成闪烁。 */
 static void feed(uvc_t *c, const unsigned char *data, int len) {
     if (len < 2) {
         return;
@@ -83,14 +89,29 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
     int eof = (info & 0x02) != 0;
 
     if (!c->hasFid) {
+        /* 流刚起，第一个包大概率是上一帧的尾巴：丢掉，等 FID 跳变 */
         c->hasFid = 1;
         c->lastFid = fid;
-    } else if (fid != c->lastFid) {
-        if (c->pendingLen > 0) {
+        c->pendingLen = 0;
+        c->aligned = 0;
+        return;
+    }
+
+    if (fid != c->lastFid) {
+        /* 帧边界：上一帧如果没攒满就是残帧，丢弃 */
+        if (c->pendingLen == c->frameCap) {
+            publish_frame(c);
+        } else if (c->pendingLen > 0) {
             c->drops++;
+            c->pendingLen = 0;
         }
         c->pendingLen = 0;
         c->lastFid = fid;
+        c->aligned = 1;
+    }
+
+    if (!c->aligned) {
+        return;
     }
 
     if (payloadLen > 0) {
@@ -104,8 +125,14 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
         }
     }
 
-    if (eof || c->pendingLen >= c->frameCap) {
+    if (c->pendingLen >= c->frameCap) {
         publish_frame(c);
+        c->aligned = 0;   /* 等下一个 FID 跳变重新对齐 */
+    } else if (eof) {
+        /* 设备标了帧尾但字节数不对：这一帧不完整，丢掉 */
+        c->drops++;
+        c->pendingLen = 0;
+        c->aligned = 0;
     }
 }
 
@@ -160,7 +187,13 @@ static void *uvc_thread(void *arg) {
                 feed(c, u->buffer + offset, actual);
             }
         } else if (u->actual_length > 0) {
-            feed(c, u->buffer, (int) u->actual_length);
+            int actual = (int) u->actual_length;
+            c->xferCount++;
+            c->xferSum += actual;
+            if (actual > c->xferMax) {
+                c->xferMax = actual;
+            }
+            feed(c, u->buffer, actual);
         }
 
         reset_urb(c, u);
@@ -365,14 +398,17 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[3] = {0, 0, 0};
+    jint values[6] = {0, 0, 0, 0, 0, 0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
         values[2] = g_ctx->drops;
+        values[3] = g_ctx->xferCount;
+        values[4] = g_ctx->xferCount > 0 ? (int) (g_ctx->xferSum / g_ctx->xferCount) : 0;
+        values[5] = g_ctx->xferMax;
     }
-    jintArray arr = (*env)->NewIntArray(env, 3);
-    (*env)->SetIntArrayRegion(env, arr, 0, 3, values);
+    jintArray arr = (*env)->NewIntArray(env, 6);
+    (*env)->SetIntArrayRegion(env, arr, 0, 6, values);
     return arr;
 }
 
