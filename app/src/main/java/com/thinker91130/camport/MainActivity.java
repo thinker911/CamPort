@@ -535,6 +535,7 @@ public class MainActivity extends Activity {
             setRecordingUi(false);
         }
         if (session != null) {
+            Diag.log(this, "stop session");
             try {
                 session.stop();
             } catch (Throwable ignored) {

@@ -404,28 +404,37 @@ public final class UvcSession {
                 | ((buf[offset + 2] & 0xFF) << 16) | ((buf[offset + 3] & 0xFF) << 24);
     }
 
-    private static String statExtra(int[] st) {
-        if (st == null || st.length < 10) {
-            return "";
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append(" resync=").append(st[6]);
-        sb.append(" hdr=").append(st[7]);
-        sb.append(" loose=").append(st[8]);
-        if (st[9] != 0) {
-            sb.append(" subErr=").append(st[9]);
-        }
-        return sb.toString();
+    private static int at(int[] a, int i) {
+        return a != null && i < a.length ? a[i] : -1;
+    }
+
+    /* 每秒无条件打一行，用于判断「没画面」卡在哪一层：收不到字节 / 字节到了不出帧 / 帧出了没显示 */
+    private static String statLine(int[] st, int frames, int w, int h) {
+        return "stat frames=" + frames + " " + w + "x" + h
+                + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
+                + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
+                + " resync=" + at(st, 6) + " hdr=" + at(st, 7) + " loose=" + at(st, 8)
+                + " subErr=" + at(st, 9) + " isoPkts=" + at(st, 10) + " isoKB=" + at(st, 11)
+                + " eofs=" + at(st, 12) + " aligned=" + at(st, 13) + " pending=" + at(st, 14)
+                + " dropPend=" + at(st, 15) + " stage=" + at(st, 16) + " relaxed=" + at(st, 17);
     }
 
     private void loop(int frameSize) {
         byte[] buffer = new byte[frameSize];
         int frames = 0;
-        long lastDiag = SystemClock.elapsedRealtime();
+        long lastStat = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
         while (running) {
             int n = UvcIsoc.poll(buffer);
+            long now = SystemClock.elapsedRealtime();
+
+            /* 每秒无条件打一行：没画面时也能看出卡在采集、拼帧还是显示 */
+            if (now - lastStat >= 1000) {
+                lastStat = now;
+                Diag.log(context, statLine(UvcIsoc.stats(), frames, width, height));
+            }
+
             if (n <= 0) {
                 SystemClock.sleep(2);
                 continue;
@@ -437,17 +446,6 @@ public final class UvcSession {
             windowFrames++;
             listener.onFrame(buffer, n, width, height);
 
-            long now = SystemClock.elapsedRealtime();
-            if (now - lastDiag >= 2000) {
-                lastDiag = now;
-                int[] st = UvcIsoc.stats();
-                Diag.log(context, "frames=" + frames + " nativeFrames=" + (st == null ? -1 : st[0])
-                        + " errors=" + (st == null ? -1 : st[1])
-                        + " drops=" + (st == null ? -1 : st[2])
-                        + " pktErr=" + (st == null ? -1 : st[3])
-                        + " xfer=" + (st == null ? -1 : st[4]) + "/" + (st == null ? -1 : st[5])
-                        + statExtra(st));
-            }
             if (now - windowStart >= 500) {
                 float fps = windowFrames * 1000f / (now - windowStart);
                 int[] stats = UvcIsoc.stats();

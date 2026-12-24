@@ -53,6 +53,12 @@ typedef struct {
     int bulkHdr;      /* 实测到的 payload 头长度，0 = 还没锁定 */
     int loose;        /* 锁不住对齐点时被迫宽松推进的次数 */
     int subErr;       /* 首次提交 URB 失败的 errno */
+    int lockTries;    /* bulk 对齐锁定失败的次数 */
+    int isoPkts;      /* 等时收到的包数 */
+    long long isoBytes;
+    int eofs;         /* 见到的 EOF 个数 */
+    int relaxed;      /* 等时长时间不出帧后是否已放宽 EOF 约束 */
+    int lastDropPending; /* 上次因字节数不符丢帧时的 pendingLen */
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -109,6 +115,9 @@ static void push_bytes(uvc_t *c, const unsigned char *p, int n) {
 
 /* 一个 payload（已剥头）到达：负责 FID 换帧检测与 EOF 收尾 */
 static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid, int eof) {
+    if (eof) {
+        c->eofs++;
+    }
     if (!c->aligned) {
         /* 起点未对齐：只等某个 payload 的 EOF 出现，之后从帧首开始收 */
         if (eof) {
@@ -136,6 +145,7 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
         } else if (c->pendingLen > 0) {
             /* 字节数不对说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
             c->drops++;
+            c->lastDropPending = c->pendingLen;
             c->pendingLen = 0;
         }
     } else if (!c->strictEof && c->pendingLen >= c->frameCap) {
@@ -216,8 +226,15 @@ static void drain_bulk(uvc_t *c) {
                 }
             }
             if (!locked) {
-                if (c->stageLen - off > (c->bulkPayload + 12) * 4) {
-                    break;            /* 攒够还没锁上，等下批再试 */
+                c->lockTries++;
+                if (c->stageLen - off > (c->bulkPayload + 12) * 2 || c->lockTries > 6) {
+                    /* 迟迟锁不住：先宽松推进，保证有画面可用于诊断 */
+                    c->loose++;
+                    int guess = c->stage[off];
+                    c->bulkHdr = (guess >= 2 && guess <= 12) ? guess : 2;
+                    c->pendingLen = 0;
+                    c->hasFid = 0;
+                    continue;
                 }
                 break;
             }
@@ -325,6 +342,8 @@ static void *uvc_thread(void *arg) {
                 if (offset + actual > (int) u->buffer_length) {
                     continue;
                 }
+                c->isoPkts++;
+                c->isoBytes += actual;
                 feed(c, u->buffer + offset, actual);
             }
         } else if (u->actual_length > 0) {
@@ -350,6 +369,14 @@ static void *uvc_thread(void *arg) {
             memcpy(c->stage + c->stageLen, u->buffer, (size_t) actual);
             c->stageLen += actual;
             drain_bulk(c);
+        }
+
+        /* 等时兜底：数据一直在来却一帧都没成，先放宽 EOF 约束把画面放出来 */
+        if (!c->bulk && !c->relaxed && c->frames == 0 && c->isoBytes > (long long) c->frameCap * 2) {
+            c->relaxed = 1;
+            c->strictEof = 0;
+            LOGE("iso relaxed (bytes=%lld pkts=%d eofs=%d pending=%d dropPend=%d)",
+                 c->isoBytes, c->isoPkts, c->eofs, c->pendingLen, c->lastDropPending);
         }
 
         reset_urb(c, u);
@@ -573,7 +600,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    jint values[18] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -585,9 +612,17 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[7] = g_ctx->bulkHdr;
         values[8] = g_ctx->loose;
         values[9] = g_ctx->subErr;
+        values[10] = g_ctx->isoPkts;
+        values[11] = (jint) (g_ctx->isoBytes >> 10);
+        values[12] = g_ctx->eofs;
+        values[13] = g_ctx->aligned;
+        values[14] = g_ctx->pendingLen;
+        values[15] = g_ctx->lastDropPending;
+        values[16] = g_ctx->stageLen;
+        values[17] = g_ctx->relaxed;
     }
-    jintArray arr = (*env)->NewIntArray(env, 10);
-    (*env)->SetIntArrayRegion(env, arr, 0, 10, values);
+    jintArray arr = (*env)->NewIntArray(env, 18);
+    (*env)->SetIntArrayRegion(env, arr, 0, 18, values);
     return arr;
 }
 
