@@ -4,19 +4,32 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- 半圆表盘：半径 8.4，光心 y=12，与相机/设置落在同一条水平线 -->
     <path
-        android:pathData="M4,17.6 a8,8 0 0,1 16,0"
+        android:pathData="M3.6,15.65 a8.4,8.4 0 0,1 16.8,0"
         android:strokeColor="#35C6D4"
         android:strokeWidth="1.7"
         android:strokeLineCap="round"
         android:fillColor="#00000000" />
     <path
-        android:pathData="M12,17.6 L16.1,12.3"
+        android:pathData="M16.19,12.93 L18.21,11.62"
+        android:strokeColor="#35C6D4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M7.81,12.93 L5.79,11.62"
+        android:strokeColor="#35C6D4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M12,15.65 L15.1,9.82"
         android:strokeColor="#35C6D4"
         android:strokeWidth="1.7"
         android:strokeLineCap="round"
         android:fillColor="#00000000" />
     <path
-        android:pathData="M12,17.6 m-1.1,0 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0"
+        android:pathData="M12,15.65 m-1.2,0 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0"
         android:fillColor="#35C6D4" />
 </vector>

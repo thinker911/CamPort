@@ -46,6 +46,7 @@ public class MainActivity extends Activity {
 
     private UsbManager usbManager;
     private GLSurfaceView surface;
+    private RotateArcView rotateArc;
     private YuvRenderer renderer;
     private UvcSession session;
     private String sessionDevice;
@@ -110,6 +111,14 @@ public class MainActivity extends Activity {
         }
 
         videoHost = findViewById(R.id.videoHost);
+        rotateArc = findViewById(R.id.rotateArc);
+        rotateArc.setDegrees(Prefs.getInt(this, Prefs.ROTATION, 0));
+        rotateArc.setListener(deg -> {
+            if (renderer != null) {
+                renderer.setRotation(deg);
+            }
+            Prefs.setInt(this, Prefs.ROTATION, deg);
+        });
         emptyState = findViewById(R.id.emptyState);
         capsuleBar = findViewById(R.id.capsuleBar);
         stats = findViewById(R.id.stats);
@@ -131,7 +140,7 @@ public class MainActivity extends Activity {
             statsVisible = !statsVisible;
             stats.setVisibility(statsVisible ? View.VISIBLE : View.GONE);
         });
-        findViewById(R.id.capQuality).setOnClickListener(v -> openSettings());
+        findViewById(R.id.capRotate).setOnClickListener(v -> toggleRotateArc());
         findViewById(R.id.capSettings).setOnClickListener(v -> openSettings());
 
         IntentFilter filter = new IntentFilter();
@@ -202,6 +211,28 @@ public class MainActivity extends Activity {
             unregisterReceiver(hotplug);
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 第三枚：展开/收起旋转控制条 */
+    private void toggleRotateArc() {
+        if (rotateArc == null) {
+            return;
+        }
+        boolean show = rotateArc.getVisibility() != View.VISIBLE;
+        if (show) {
+            rotateArc.setDegrees(Prefs.getInt(this, Prefs.ROTATION, 0));
+            rotateArc.setVisibility(View.VISIBLE);
+            rotateArc.setAlpha(0f);
+            rotateArc.setTranslationY(dpLocal(12));
+            rotateArc.animate().alpha(1f).translationY(0f).setDuration(140).start();
+        } else {
+            rotateArc.animate().alpha(0f).translationY(dpLocal(12)).setDuration(120)
+                    .withEndAction(() -> rotateArc.setVisibility(View.GONE)).start();
+        }
+    }
+
+    private float dpLocal(float v) {
+        return v * getResources().getDisplayMetrics().density;
     }
 
     private void openSettings() {

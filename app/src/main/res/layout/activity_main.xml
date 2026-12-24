@@ -77,6 +77,14 @@
             android:textSize="11sp" />
     </LinearLayout>
 
+    <com.thinker91130.camport.RotateArcView
+        android:id="@+id/rotateArc"
+        android:layout_width="236dp"
+        android:layout_height="116dp"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="76dp"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/capsuleBar"
         android:layout_width="wrap_content"
@@ -110,16 +118,16 @@
             android:src="@drawable/ic_cap_fps" />
 
         <ImageButton
-            android:id="@+id/capQuality"
+            android:id="@+id/capRotate"
             android:layout_width="64dp"
             android:layout_height="40dp"
             android:layout_marginEnd="6dp"
             android:layout_marginStart="6dp"
             android:background="@drawable/bg_capsule"
-            android:contentDescription="画质切换"
+            android:contentDescription="旋转画面"
             android:padding="9dp"
             android:scaleType="fitCenter"
-            android:src="@drawable/ic_cap_quality" />
+            android:src="@drawable/ic_cap_rotate" />
 
         <ImageButton
             android:id="@+id/capSettings"
