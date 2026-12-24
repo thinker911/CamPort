@@ -438,7 +438,12 @@ public final class UvcSession {
                         + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
                         + " resync=" + at(st, 6) + " hdr=" + at(st, 7)
                         + (bulkMode ? (" stride=" + at(st, 9) + " off=" + at(st, 10)
-                        + " score=" + at(st, 11) + " cand=" + Integer.toHexString(at(st, 12))) : ""));
+                        + " score=" + at(st, 11) + " cand=" + Integer.toHexString(at(st, 12))
+                        + " tail=" + at(st, 21))
+                        : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " eof=" + at(st, 15)
+                        + " fidTog=" + at(st, 16) + " short=" + at(st, 17)
+                        + " shortAvg=" + at(st, 18) + " pktErrX=" + at(st, 19)
+                        + " pktErrO=" + at(st, 20))));
             }
             if (n <= 0) {
                 SystemClock.sleep(2);

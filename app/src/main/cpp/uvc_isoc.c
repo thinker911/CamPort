@@ -61,7 +61,23 @@ typedef struct {
     int strideScore; /* 步长自校验的命中数 / 最多可校验数 */
     int candScore[5];/* 各候选步长的命中数，打包进诊断 */
     int scanDone;
+    int scanPass;     /* 步长已独立量了几条传输（要求两次一致才采用） */
+    int scanS1;
+    unsigned char *fbuf;   /* 批量：帧数据连续缓冲（帧尾按 EOF 定位） */
+    int fbufLen;
+    int fbufCap;
+    long long acc;        /* 从开流起累计收到的帧数据字节，用来算帧尾落在 payload 内的位置 */
+    int eofTail;          /* 诊断：帧尾那条 payload 里属于下一帧的尾巴长度 */
     int xferSeen;
+    /* --- 等时体检计数（只用于弄清丢帧发生在哪一步，不参与逻辑） --- */
+    int isoPkts;     /* 真正收到数据的 iso 包 */
+    int isoZero;     /* 长度 0 的空微帧包 */
+    int eofSeen;     /* 带 EOF 位的 payload 数（≈ 帧边界数） */
+    int fidTog;      /* 因 FID 变化丢弃残帧的次数 */
+    int shortCnt;    /* 帧尾字节数不对被丢的帧数 */
+    long long shortSum; /* 这些帧一共缺了多少字节 */
+    int pktErrExdev;
+    int pktErrOther;
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -128,6 +144,7 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
 
     if (c->hasFid && fid != c->lastFid && c->pendingLen > 0) {
         /* FID 变了但上一帧没收满：残帧丢弃 */
+        c->fidTog++;
         c->drops++;
         c->pendingLen = 0;
     }
@@ -137,10 +154,13 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
     push_bytes(c, data, len);
 
     if (eof) {
+        c->eofSeen++;
         if (c->pendingLen == c->frameCap) {
             publish_frame(c);
         } else if (c->pendingLen > 0) {
             /* 字节数不对说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
+            c->shortCnt++;
+            c->shortSum += (long long) (c->frameCap - c->pendingLen);
             c->drops++;
             c->pendingLen = 0;
         }
@@ -183,95 +203,196 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
 static const int kStrideCand[5] = {15720, 15732, 15372, 15360, 15376};
 #define BULK_STRIDE_DEFAULT 15720
 #define BULK_BUF_SIZE 131072
-#define BULK_STAGE_CAP (BULK_STRIDE_DEFAULT + 64)
+#define BULK_STAGE_CAP (2 * 16384 + 512)
 
-static void feed_bulk_group(uvc_t *c, const unsigned char *p, int n) {
-    if (n < 2) {
-        return;
+/* payload 头判定：首字节是头长（2..12），第二字节是 info，UVC 规定只有低 2 位有效 */
+static int is_payload_header(const unsigned char *p) {
+    unsigned char b = p[0];
+    if (b < 2 || b > 12) {
+        return 0;
     }
-    int raw = p[0];
-    if (raw >= 2 && raw <= 12 && raw < n) {
-        int fid = 0;
-        int eof = 0;
-        int hl = parse_header(p, n, &fid, &eof);
-        if (c->bulkHdr == 0) {
-            c->bulkHdr = hl;
-        }
-        int remaining = c->frameCap - c->pendingLen;
-        int dataLen = n - hl;
-        if (dataLen > remaining) {
-            dataLen = remaining;      /* 帧尾那条只取剩余量 */
-        }
-        if (dataLen > 0) {
-            accept_payload(c, p + hl, dataLen, fid, eof);
-        }
-        return;
-    }
-    /* 这一组的起点不像头：按上一组被截断处理，整组当续传数据 */
-    c->resync++;
-    int remaining = c->frameCap - c->pendingLen;
-    int dataLen = n < remaining ? n : remaining;
-    if (dataLen > 0) {
-        push_bytes(c, p, dataLen);
-    }
+    return (p[1] & 0xFC) == 0;
 }
 
-/* 用首条大传输给候选步长打分：起点像头、且每隔一个步长的位置也像头，才算对 */
+/* 从 base[from] 起找「下一条 payload 的起点」：该位置像头，且隔一个标准步长的位置也像头。
+   两处同时像头的概率极低，可排除数据里偶然相似的字节。
+   返回 >=0 位置，-1 已确定没有，-2 数据还不够判断。 */
+static int find_next_header(const unsigned char *base, int left, int from, int stride) {
+    int lim = from + stride;
+    if (lim > left - 1) {
+        lim = left - 1;
+    }
+    for (int i = from; i < lim; i++) {
+        if (i + stride + 2 > left) {
+            return -2;
+        }
+        if (!is_payload_header(base + i)) {
+            continue;
+        }
+        if (is_payload_header(base + i + stride)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 批量数据接进来：数据按到达顺序连续累积，帧边界只由 payload 的 EOF 位决定 */
+static void bulk_append(uvc_t *c, const unsigned char *p, int n) {
+    if (c->fbuf == NULL || n <= 0) {
+        return;
+    }
+    if (c->fbufLen + n > c->fbufCap) {
+        int drop = c->fbufLen + n - c->fbufCap;
+        if (drop >= c->fbufLen) {
+            c->fbufLen = 0;
+        } else {
+            memmove(c->fbuf, c->fbuf + drop, (size_t) (c->fbufLen - drop));
+            c->fbufLen -= drop;
+        }
+        if (n > c->fbufCap) {
+            p += (n - c->fbufCap);
+            n = c->fbufCap;
+        }
+    }
+    memcpy(c->fbuf + c->fbufLen, p, (size_t) n);
+    c->fbufLen += n;
+}
+
+static void bulk_publish(uvc_t *c, const unsigned char *src) {
+    pthread_mutex_lock(&c->lock);
+    if (c->readyLen > 0) {
+        c->drops++;
+    }
+    memcpy(c->ready, src, (size_t) c->frameCap);
+    c->readyLen = c->frameCap;
+    c->frames++;
+    pthread_mutex_unlock(&c->lock);
+}
+
+/* 这条 payload 带 EOF：帧的最后一字节在它内部第 r 个数据字节处（开流即帧首，按累计量取模算）。
+   d 是这条 payload 的数据长度；返回 1 表示收了一帧。 */
+static int bulk_close_frame(uvc_t *c, int d, int trimmed, int *outR) {
+    int r = -1;
+    if (c->fbuf == NULL || d <= 0) {
+        return 0;
+    }
+    if (trimmed) {
+        r = d;                                 /* 这条正好结束在帧尾 */
+    } else {
+        long long m = (c->acc - d) % c->frameCap;
+        if (m < 0) {
+            m += c->frameCap;
+        }
+        if (m + d >= c->frameCap) {
+            r = (int) (c->frameCap - m);       /* 帧尾在这条数据里第 r 个字节之后 */
+        }
+    }
+    *outR = r;
+    if (r < 0 || r > d) {
+        c->resync++;
+        return 0;
+    }
+    int end = c->fbufLen - d + r;              /* 帧尾在缓冲里的绝对位置 */
+    if (end >= c->frameCap) {
+        bulk_publish(c, c->fbuf + end - c->frameCap);
+        c->eofTail = d - r;
+    } else {
+        c->shortCnt++;
+        c->drops++;
+        return 0;
+    }
+    /* 帧尾之后的字节是下一帧的开头，留在缓冲里 */
+    int keep = c->fbufLen - end;
+    if (keep > 0) {
+        memmove(c->fbuf, c->fbuf + end, (size_t) keep);
+    }
+    c->fbufLen = keep;
+    return 1;
+}
+
+/* 给某个步长打分：起点像头、且每隔一个步长的位置也像头，命中几个就有几分 */
+static int score_stride(const unsigned char *p, int n, int S, int *outOff, int *outMaxK) {
+    int maxK = 0;
+    for (int k = 1; k <= 8; k++) {
+        if ((long long) k * S < n) {
+            maxK = k;
+        }
+    }
+    if (outMaxK != NULL) {
+        *outMaxK = maxK;
+    }
+    if (maxK < 4) {
+        return -1;
+    }
+    int cBest = -1;
+    int cOff = 0;
+    for (int off = 0; off < S; off++) {
+        if (!is_payload_header(p + off)) {
+            continue;
+        }
+        int s = 0;
+        for (int k = 1; k <= maxK; k++) {
+            long long idx = (long long) off + (long long) k * S;
+            if (idx >= n) {
+                break;
+            }
+            if (!is_payload_header(p + idx)) {
+                break;
+            }
+            s++;
+        }
+        if (s > cBest) {
+            cBest = s;
+            cOff = off;
+        }
+    }
+    if (outOff != NULL) {
+        *outOff = cOff;
+    }
+    return cBest;
+}
+
+/* 用首条大传输实测整条 payload 的标准长度：15,000..16,384 全区间逐个试 */
 static void bulk_scan(uvc_t *c, const unsigned char *p, int n) {
     int bestS = 0;
     int bestOff = 0;
     int bestScore = -1;
-    int i;
-    for (i = 0; i < 5; i++) {
-        int S = kStrideCand[i];
+    int bestK = 0;
+    for (int S = 15000; S <= 16384; S++) {
         int maxK = 0;
         for (int k = 1; k <= 8; k++) {
             if ((long long) k * S < n) {
                 maxK = k;
             }
         }
-        int cBest = -1;
-        int cOff = 0;
-        if (maxK >= 4) {
-            int lim = S < 3072 ? S : 3072;   /* 起点只可能落在第一个步长内 */
-            for (int off = 0; off < lim; off++) {
-                unsigned char b = p[off];
-                if (b < 2 || b > 12) {
-                    continue;
-                }
-                int s = 0;
-                for (int k = 1; k <= maxK; k++) {
-                    long long idx = (long long) off + (long long) k * S;
-                    if (idx >= n) {
-                        break;
-                    }
-                    unsigned char q = p[idx];
-                    if (q >= 2 && q <= 12) {
-                        s++;
-                    }
-                }
-                if (s > cBest) {
-                    cBest = s;
-                    cOff = off;
-                }
-            }
+        if (maxK < 5) {
+            continue;
         }
-        c->candScore[i] = cBest > 0 ? cBest : 0;
-        if (cBest > bestScore) {
-            bestScore = cBest;
+        int off = 0;
+        int sc = score_stride(p, n, S, &off, &maxK);
+        if (sc > bestScore) {
+            bestScore = sc;
             bestS = S;
-            bestOff = cOff;
+            bestOff = off;
+            bestK = maxK;
         }
     }
+    for (int i = 0; i < 5; i++) {
+        int off = 0;
+        int maxK = 0;
+        int sc = score_stride(p, n, kStrideCand[i], &off, &maxK);
+        c->candScore[i] = sc > 0 ? sc : 0;
+    }
     c->scanDone = 1;
-    if (bestS > 0 && bestOff < bestS && bestScore >= 5) {
+    if (bestS > 0 && bestScore >= 5 && bestScore >= bestK - 1) {
         c->stride = bestS;
         c->bulkOff = bestOff;
+        c->strideScore = bestScore;
     } else {
         c->stride = BULK_STRIDE_DEFAULT;
         c->bulkOff = 0;
+        c->strideScore = bestScore > 0 ? bestScore : 0;
     }
-    c->strideScore = bestScore < 0 ? 0 : bestScore;
     LOGI("bulk scan stride=%d off=%d score=%d cand=%d/%d/%d/%d/%d",
          c->stride, c->bulkOff, c->strideScore,
          c->candScore[0], c->candScore[1], c->candScore[2], c->candScore[3], c->candScore[4]);
@@ -282,19 +403,27 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
         return;
     }
     c->xferSeen++;
+
     if (!c->scanDone) {
-        /* 攒到能覆盖 6 个步长的传输再定步长；连着 3 条都太短就直接用默认步长开跑 */
-        if (n >= c->stride * 6) {
-            bulk_scan(c, p, n);
-        } else if (c->xferSeen >= 3) {
+        int big = n >= c->stride * 6;
+        if (!big) {
+            if (c->xferSeen < 100) {
+                /* 开流前的小探测包定不出步长，但它们本来就是无效数据，直接丢 */
+                return;
+            }
             c->scanDone = 1;
             c->stride = BULK_STRIDE_DEFAULT;
             c->bulkOff = 0;
             c->strideScore = -1;
+        } else if (c->scanPass == 0) {
+            bulk_scan(c, p, n);
+            c->scanS1 = c->stride;
+            c->scanPass = 1;
         } else {
-            return;
+            bulk_scan(c, p, n);
+            c->scanPass = 2;
+            c->scanDone = 1;
         }
-        /* 扫描用的这条：跳过边界之前的残字节，从第一个 payload 边界开始收 */
         if (c->bulkOff > 0) {
             if (c->bulkOff >= n) {
                 return;
@@ -303,24 +432,73 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
             n -= c->bulkOff;
         }
     }
-    /* 按步长推进；跨传输的那条留在 stage 里等下一段补齐 */
+
     while (n > 0) {
-        int room = c->stride - c->stageLen;
+        if (c->stage == NULL) {
+            break;
+        }
+        int room = c->stageCap - c->stageLen;
         if (room <= 0) {
-            room = 1;
+            break;
         }
         int take = n < room ? n : room;
-        if (c->stage != NULL && c->stageLen + take <= c->stageCap) {
-            memcpy(c->stage + c->stageLen, p, (size_t) take);
-            c->stageLen += take;
-        }
+        memcpy(c->stage + c->stageLen, p, (size_t) take);
+        c->stageLen += take;
         p += take;
         n -= take;
-        if (c->stageLen >= c->stride) {
-            if (c->stage != NULL) {
-                feed_bulk_group(c, c->stage, c->stride);
+
+        int off = 0;
+        int rTmp = -1;
+        while (c->stageLen - off >= 2) {
+            unsigned char *base = c->stage + off;
+            int left = c->stageLen - off;
+            if (!is_payload_header(base)) {
+                int f = find_next_header(base, left, 1, c->stride);
+                if (f == -2) {
+                    break;
+                }
+                if (f > 0) {
+                    c->loose++;                 /* 偏移自纠次数 */
+                    off += f;
+                } else {
+                    c->resync++;
+                    off += 1;
+                }
+                continue;
             }
-            c->stageLen = 0;
+            int hl = base[0];
+            int eof = (base[1] & 0x02) != 0;
+            int end = c->stride;
+            int trimmed = 0;
+            if (eof) {
+                /* 帧尾那条按规范会比标准步长短：用它后面那条 payload 的起点定真实长度 */
+                int f = find_next_header(base, left, hl, c->stride);
+                if (f == -2) {
+                    break;
+                }
+                if (f > hl && f < end) {
+                    end = f;
+                    trimmed = 1;
+                }
+            }
+            if (end <= hl) {
+                end = hl + 1;
+            }
+            if (left < end) {
+                break;                         /* 等后面的传输补齐 */
+            }
+            bulk_append(c, base + hl, end - hl);
+            c->acc += end - hl;
+            if (eof) {
+                bulk_close_frame(c, end - hl, trimmed, &rTmp);
+            }
+            off += end;
+        }
+        if (off > 0) {
+            c->stageLen -= off;
+            if (c->stageLen > 0) {
+                memmove(c->stage, c->stage + off, (size_t) c->stageLen);
+            }
         }
     }
 }
@@ -363,12 +541,19 @@ static void *uvc_thread(void *arg) {
             for (int i = 0; i < u->number_of_packets; i++) {
                 if (u->iso_frame_desc[i].status != 0) {
                     c->pktErr++;
+                    if (u->iso_frame_desc[i].status == -EXDEV) {
+                        c->pktErrExdev++;
+                    } else {
+                        c->pktErrOther++;
+                    }
                     continue;
                 }
                 int actual = (int) u->iso_frame_desc[i].actual_length;
                 if (actual <= 0) {
+                    c->isoZero++;
                     continue;
                 }
+                c->isoPkts++;
                 /* Android 的 usbdevfs_iso_packet_desc 没有 offset 字段，按等长包推算 */
                 int offset = i * c->maxPacket;
                 if (offset + actual > (int) u->buffer_length) {
@@ -462,7 +647,7 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         }
         c->urbs[i] = u;
         c->buffers[i] = buf;
-        if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
+        if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) != 0) {
             set_error("submit urb");
             LOGE("submit urb %d (packets=%d) failed: %s", i, packets, strerror(errno));
             break;
@@ -486,6 +671,7 @@ static void release_ctx(uvc_t *c) {
     free(c->buffers);
     free(c->pending);
     free(c->stage);
+    free(c->fbuf);
     free(c->ready);
     if (c->mutexReady) {
         pthread_mutex_destroy(&c->lock);
@@ -523,8 +709,8 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     c->frameCap = frameCap;
     c->bulk = bulk ? 1 : 0;
     c->bulkPayload = bulkPayload;
-    /* 批量端点可靠且有序：开局即认为已对齐，避免一直等 EOF 导致迟迟不出帧 */
-    c->aligned = c->bulk ? 1 : 0;
+    /* 等时靠启动时等一个 EOF 对齐；批量也走同一规则（用 payload 的 EOF 位定帧边界） */
+    c->aligned = 0;
     c->strictEof = c->bulk ? 0 : 1;
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
@@ -537,7 +723,12 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         c->stageCap = BULK_STAGE_CAP;
         c->stageLen = 0;
         c->stage = (unsigned char *) malloc((size_t) c->stageCap);
-        if (c->stage == NULL) {
+        c->fbufCap = frameCap + 2 * BULK_STRIDE_DEFAULT + 64;
+        c->fbuf = (unsigned char *) malloc((size_t) c->fbufCap);
+        c->fbufLen = 0;
+        c->acc = 0;
+        c->eofTail = 0;
+        if (c->stage == NULL || c->fbuf == NULL) {
             release_ctx(c);
             return -6;
         }
@@ -604,7 +795,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[13] = {0};
+    jint values[22] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -631,9 +822,19 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
             packed |= s << (i * 4);
         }
         values[12] = packed;
+        /* 等时体检：收到数据的包数 / 空微帧 / 帧边界数 / FID 换帧丢帧 / 帧尾不满的帧数与平均缺口 */
+        values[13] = g_ctx->isoPkts;
+        values[14] = g_ctx->isoZero;
+        values[15] = g_ctx->eofSeen;
+        values[16] = g_ctx->fidTog;
+        values[17] = g_ctx->shortCnt;
+        values[18] = g_ctx->shortCnt > 0 ? (int) (g_ctx->shortSum / g_ctx->shortCnt) : 0;
+        values[19] = g_ctx->pktErrExdev;
+        values[20] = g_ctx->pktErrOther;
+        values[21] = g_ctx->eofTail;
     }
-    jintArray arr = (*env)->NewIntArray(env, 13);
-    (*env)->SetIntArrayRegion(env, arr, 0, 13, values);
+    jintArray arr = (*env)->NewIntArray(env, 22);
+    (*env)->SetIntArrayRegion(env, arr, 0, 22, values);
     return arr;
 }
 
