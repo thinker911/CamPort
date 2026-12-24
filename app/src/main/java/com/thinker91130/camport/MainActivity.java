@@ -16,6 +16,9 @@ import android.hardware.usb.UsbManager;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -34,6 +37,12 @@ public class MainActivity extends Activity {
     private LinearLayout stats;
     private TextView statLine1;
     private TextView statLine2;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    /** 本轮插入的时刻：插线后先等系统把授权写回，别抢着弹自己的窗口 */
+    private long lastAttachAt;
+    /** 已经主动申请过授权的设备，避免同一台设备反复弹窗 */
+    private final java.util.HashSet<String> permissionAsked = new java.util.HashSet<>();
 
     private UsbManager usbManager;
     private GLSurfaceView surface;
@@ -68,7 +77,22 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver hotplug = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            String action = intent == null ? null : intent.getAction();
+            if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                lastAttachAt = SystemClock.elapsedRealtime();
+                permissionAsked.clear();
+            } else if (ACTION_USB_PERMISSION.equals(action)) {
+                boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                if (!granted) {
+                    statLine2.setText("未获得授权 · 插线后请在系统弹窗点确定");
+                }
+            }
             refresh();
+            if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                /* 系统授权是异步写回的，稍后再复查两次 */
+                ui.postDelayed(MainActivity.this::refresh, 400);
+                ui.postDelayed(MainActivity.this::refresh, 1200);
+            }
         }
     };
 
@@ -79,6 +103,11 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
 
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        /* 由插线事件冷启动时，系统授权也是异步写回的，同样要给窗口 */
+        if (getIntent() != null
+                && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction())) {
+            lastAttachAt = SystemClock.elapsedRealtime();
+        }
 
         videoHost = findViewById(R.id.videoHost);
         emptyState = findViewById(R.id.emptyState);
@@ -122,6 +151,17 @@ public class MainActivity extends Activity {
         }
 
         refresh();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())) {
+            lastAttachAt = SystemClock.elapsedRealtime();
+            permissionAsked.clear();
+            ui.postDelayed(this::refresh, 400);
+            ui.postDelayed(this::refresh, 1200);
+        }
     }
 
     @Override
@@ -195,17 +235,33 @@ public class MainActivity extends Activity {
     }
 
     private void startIfReady(DeviceScanner.Dev dev) {
-        long now = android.os.SystemClock.elapsedRealtime();
-        if (now - lastStartAt < 800) {
+        statLine1.setText(dev.label);
+        if (usbManager.hasPermission(dev.device)) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastStartAt < 800) {
+                return;         /* 刚停过流，冷却一下再开 */
+            }
+            lastStartAt = now;
+            statLine2.setText(dev.isIso() ? "正在开流…" : "批量传输设备");
+            startSession(dev);
             return;
         }
-        lastStartAt = now;
-        statLine1.setText(dev.label);
-        statLine2.setText(dev.isIso() ? "正在开流…" : "批量传输设备");
-        if (!usbManager.hasPermission(dev.device)) {
+
+        long sinceAttach = SystemClock.elapsedRealtime() - lastAttachAt;
+        if (sinceAttach < 1600) {
+            /* 刚插上：系统会自己把「默认应用」的授权写回来，先等着，不要叠一个自己的弹窗 */
+            statLine2.setText("等待系统授权…");
+            ui.postDelayed(this::refresh, 300);
+            return;
+        }
+        if (permissionAsked.add(dev.device.getDeviceName())) {
             requestUsbPermission(dev.device);
         } else {
-            startSession(dev);
+            statLine2.setText("未获得授权 · 拔插一次或点这里重试");
+            statLine2.setOnClickListener(v -> {
+                permissionAsked.clear();
+                requestUsbPermission(dev.device);
+            });
         }
     }
 

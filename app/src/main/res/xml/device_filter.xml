@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 实测内窥镜：Generic HD camera -->
+    <usb-device vendor-id="13468" product-id="1041" />
+    <!-- 实测采集卡：MACROSILICON C1-2 USB3 Video -->
+    <usb-device vendor-id="13407" product-id="8496" />
     <!-- 标准 UVC 视频类设备 -->
     <usb-device class="14" />
     <!-- 复合设备（视频+音频），设备级类为 239/2/1 -->
