@@ -39,22 +39,13 @@ public final class UvcSession {
     private UsbDeviceConnection connection;
     private UsbInterface streamInterface;
     private UsbInterface altZeroInterface;
-    /** 全局会话世代：新一代会话启动后，旧会话的取流线程必须自杀，避免两个线程抢同一个 native 上下文 */
+    /** 全局会话世代：新会话启动后旧取流线程必须自杀，避免两个线程抢同一个 native 上下文 */
     private static final java.util.concurrent.atomic.AtomicInteger SESSION_GEN =
             new java.util.concurrent.atomic.AtomicInteger();
-
-    private final Object nativeLock = new Object();
     private int gen;
+    private volatile int urbs;
     private Thread worker;
     private volatile boolean running;
-    private int nativeFd;
-    private int nativeEp;
-    private int nativePayload;
-    private int nativeFrameCap;
-    private int nativePackets;
-    private int nativeBulkPayload;
-    private boolean nativeBulk;
-    private volatile int urbs;
     private int width;
     private int height;
     private String state = "";
@@ -211,16 +202,12 @@ public final class UvcSession {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
 
-        /* 等时回到 32（0.3.16 实测流畅的基线），pktErr 涨太快时再自动降档 */
-        nativeFd = connection.getFileDescriptor();
-        nativeEp = streamEp.getAddress();
-        nativePayload = maxPayload;
-        nativeFrameCap = frameSize;
-        nativePackets = bulk ? 0 : 16;
-        nativeBulkPayload = bulk ? negotiatedPayload : 0;
-        nativeBulk = bulk;
+        int urbs = bulk ? 24 : 32;
+        int packets = bulk ? 0 : 16;
+        this.urbs = urbs;
         gen = SESSION_GEN.incrementAndGet();
-        int started = startNative(bulk ? 24 : 32);
+        int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
+                maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
         if (started <= 0) {
             String err = safeLastError();
             if (!err.isEmpty()) {
@@ -244,7 +231,7 @@ public final class UvcSession {
 
     public void stop() {
         running = false;
-        SESSION_GEN.incrementAndGet();   /* 让本会话线程立刻失效 */
+        SESSION_GEN.incrementAndGet();   /* 让本会话的取流线程立刻失效 */
         Thread t = worker;
         worker = null;
         if (t != null) {
@@ -253,7 +240,7 @@ public final class UvcSession {
             } catch (InterruptedException ignored) {
             }
             if (t.isAlive()) {
-                Diag.log(context, "取流线程未按时退出，强制断开");
+                Diag.log(context, "取流线程未按时退出");
                 t.interrupt();
             }
         }
@@ -428,50 +415,27 @@ public final class UvcSession {
                 | ((buf[offset + 2] & 0xFF) << 16) | ((buf[offset + 3] & 0xFF) << 24);
     }
 
-    private int startNative(int urbsToUse) {
-        synchronized (nativeLock) {
-            int started = UvcIsoc.start(nativeFd, nativeEp, nativePayload, nativeFrameCap,
-                    urbsToUse, nativePackets, nativeBulkPayload, nativeBulk);
-            if (started > 0) {
-                urbs = urbsToUse;
-            }
-            return started;
-        }
-    }
-
     private static int at(int[] a, int i) {
         return a != null && i < a.length ? a[i] : -1;
-    }
-
-    /* 每秒无条件打一行，用于判断「没画面」卡在哪一层：收不到字节 / 字节到了不出帧 / 帧出了没显示 */
-    private static String statLine(int[] st, int frames, int w, int h) {
-        return "stat frames=" + frames + " " + w + "x" + h
-                + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
-                + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
-                + " resync=" + at(st, 6) + " hdr=" + at(st, 7) + " loose=" + at(st, 8)
-                + " subErr=" + at(st, 9) + " isoPkts=" + at(st, 10) + " isoKB=" + at(st, 11)
-                + " eofs=" + at(st, 12) + " aligned=" + at(st, 13) + " pending=" + at(st, 14)
-                + " dropPend=" + at(st, 15) + " stage=" + at(st, 16) + " relaxed=" + at(st, 17);
     }
 
     private void loop(int frameSize) {
         byte[] buffer = new byte[frameSize];
         int frames = 0;
-        long lastStat = SystemClock.elapsedRealtime();
+        long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
-        int lastPktErr = -1;
-        int hotWindows = 0;
         while (running && gen == SESSION_GEN.get()) {
             int n = UvcIsoc.poll(buffer);
             long now = SystemClock.elapsedRealtime();
-
-            /* 每秒无条件打一行：没画面时也能看出卡在采集、拼帧还是显示 */
-            if (now - lastStat >= 1000) {
-                lastStat = now;
-                Diag.log(context, statLine(UvcIsoc.stats(), frames, width, height));
+            if (now - lastDiag >= 1000) {
+                lastDiag = now;
+                int[] st = UvcIsoc.stats();
+                Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
+                        + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
+                        + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
+                        + " resync=" + at(st, 6) + " hdr=" + at(st, 7));
             }
-
             if (n <= 0) {
                 SystemClock.sleep(2);
                 continue;

@@ -49,16 +49,9 @@ typedef struct {
     int stageCap;
     int pktErr;
     int strictEof;
-    int resync;
-    int bulkHdr;      /* 实测到的 payload 头长度，0 = 还没锁定 */
-    int loose;        /* 锁不住对齐点时被迫宽松推进的次数 */
-    int subErr;       /* 首次提交 URB 失败的 errno */
-    int lockTries;    /* bulk 对齐锁定失败的次数 */
-    int isoPkts;      /* 等时收到的包数 */
-    long long isoBytes;
-    int eofs;         /* 见到的 EOF 个数 */
-    int relaxed;      /* 等时长时间不出帧后是否已放宽 EOF 约束 */
-    int lastDropPending; /* 上次因字节数不符丢帧时的 pendingLen */
+    int resync;      /* 传输首字节不是合法头、被当作上条数据续传的次数 */
+    int loose;       /* 同上但累计总字节数用途的计数（保留给诊断） */
+    int bulkHdr;     /* 实测到的 payload 头长 */
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -115,9 +108,6 @@ static void push_bytes(uvc_t *c, const unsigned char *p, int n) {
 
 /* 一个 payload（已剥头）到达：负责 FID 换帧检测与 EOF 收尾 */
 static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid, int eof) {
-    if (eof) {
-        c->eofs++;
-    }
     if (!c->aligned) {
         /* 起点未对齐：只等某个 payload 的 EOF 出现，之后从帧首开始收 */
         if (eof) {
@@ -145,7 +135,6 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
         } else if (c->pendingLen > 0) {
             /* 字节数不对说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
             c->drops++;
-            c->lastDropPending = c->pendingLen;
             c->pendingLen = 0;
         }
     } else if (!c->strictEof && c->pendingLen >= c->frameCap) {
@@ -179,61 +168,37 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
     accept_payload(c, data + hl, len - hl, fid, eof);
 }
 
-/* 批量：一个传输里可能塞多个 payload，也可能把一个 payload 截断到两个传输。
-   头和数据的长度都不能靠猜：先用「同长度头 + 固定步长 3 连」把对齐点锁住，
-   锁定后按实测的头长推进；锁不住时记 loose 并宽松推进，保证有画面可用于诊断。 */
-static void drain_bulk(uvc_t *c) {
-    int off = 0;
-    while (c->stageLen - off >= 2) {
-        unsigned char *p = c->stage + off;
-        int raw = p[0];
-
-        if (raw < 2 || raw > 12) {
-            /* 这个位置不是合法 payload 头：位置已经错开，残帧作废并向后找下一个合法头 */
-            c->resync++;
-            c->pendingLen = 0;
-            c->hasFid = 0;
-            int found = -1;
-            for (int k = 1; k <= 64 && off + k + 1 < c->stageLen; k++) {
-                int h = c->stage[off + k];
-                if (h >= 2 && h <= 12) {
-                    found = k;
-                    break;
-                }
-            }
-            if (found < 0) {
-                c->loose++;
-                break;              /* 等更多数据再判断 */
-            }
-            off += found;
-            continue;
-        }
-
+/* 批量：URB 缓冲按「一条 payload + 最大头」分配，所以一次传输大致就是一条 payload。
+   首字节是合法头（2..12）→ 剥头后剩余全是数据；不是合法头 → 说明上一条被截断，
+   整段都是续传数据。这样不依赖任何定长假设，也不会有跨传输错位。 */
+static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
+    if (n < 2) {
+        return;
+    }
+    int raw = p[0];
+    if (raw >= 2 && raw <= 12 && raw < n) {
         int fid = 0;
         int eof = 0;
-        int hl = parse_header(p, c->stageLen - off, &fid, &eof);
+        int hl = parse_header(p, n, &fid, &eof);
         if (c->bulkHdr == 0) {
             c->bulkHdr = hl;
         }
-        /* dwMaxPayloadTransferSize 是整条 payload 的上限，头在这条里面：
-           所以每条携带的数据 = 总长 - 头长，帧尾那条只剩剩余量 */
-        int per = c->bulkPayload - hl;
-        if (per <= 0) {
-            break;
-        }
         int remaining = c->frameCap - c->pendingLen;
-        int take = per < remaining ? per : remaining;
-        if (c->stageLen - off - hl < take) {
-            break;                  /* 这条 payload 还没收全 */
+        int dataLen = n - hl;
+        if (dataLen > remaining) {
+            dataLen = remaining;      /* 帧尾那条只取剩余量 */
         }
-        accept_payload(c, p + hl, take, fid, eof);
-        off += hl + take;
+        if (dataLen > 0) {
+            accept_payload(c, p + hl, dataLen, fid, eof);
+        }
+        return;
     }
-    if (off > 0) {
-        c->stageLen -= off;
-        if (c->stageLen > 0) {
-            memmove(c->stage, c->stage + off, (size_t) c->stageLen);
-        }
+    /* 不是合法头：上一条 payload 被截断，这段整段当数据续上 */
+    c->resync++;
+    int remaining = c->frameCap - c->pendingLen;
+    int dataLen = n < remaining ? n : remaining;
+    if (dataLen > 0) {
+        push_bytes(c, p, dataLen);
     }
 }
 
@@ -286,8 +251,6 @@ static void *uvc_thread(void *arg) {
                 if (offset + actual > (int) u->buffer_length) {
                     continue;
                 }
-                c->isoPkts++;
-                c->isoBytes += actual;
                 feed(c, u->buffer + offset, actual);
             }
         } else if (u->actual_length > 0) {
@@ -297,32 +260,8 @@ static void *uvc_thread(void *arg) {
             if (actual > c->xferMax) {
                 c->xferMax = actual;
             }
-            if (c->stageLen + actual > c->stageCap) {
-                int cap = c->stageCap > 0 ? c->stageCap : 131072;
-                while (cap < c->stageLen + actual) {
-                    cap *= 2;
-                }
-                unsigned char *grown = (unsigned char *) realloc(c->stage, (size_t) cap);
-                if (grown == NULL) {
-                    c->stageLen = 0;
-                    continue;
-                }
-                c->stage = grown;
-                c->stageCap = cap;
-            }
-            memcpy(c->stage + c->stageLen, u->buffer, (size_t) actual);
-            c->stageLen += actual;
-            drain_bulk(c);
+            feed_bulk_transfer(c, u->buffer, actual);
         }
-
-        /* 等时兜底：数据一直在来却一帧都没成，先放宽 EOF 约束把画面放出来 */
-        if (!c->bulk && !c->relaxed && c->frames == 0 && c->isoBytes > (long long) c->frameCap * 2) {
-            c->relaxed = 1;
-            c->strictEof = 0;
-            LOGE("iso relaxed (bytes=%lld pkts=%d eofs=%d pending=%d dropPend=%d)",
-                 c->isoBytes, c->isoPkts, c->eofs, c->pendingLen, c->lastDropPending);
-        }
-
         reset_urb(c, u);
         if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
             c->errors++;
@@ -366,9 +305,10 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
     int bufSize;
     if (c->bulk) {
         urbSize = (int) sizeof(struct usbdevfs_urb);
-        /* 设备会把 URB 填满、一个传输里可能含多个 payload，
-           由 stage 暂存区按 payload 长度切分，这里保持较大缓冲减少取数次数 */
-        bufSize = 131072;
+        /* 缓冲只装一条 payload（数据上限 + 最大 12 字节头）：
+           内核按「填满或短包」完成传输，于是每次传输都从 payload 边界开始，
+           不再需要任何定长切分假设 */
+        bufSize = (c->bulkPayload > 0 ? c->bulkPayload : 15360) + 16;
     } else {
         urbSize = (int) (sizeof(struct usbdevfs_urb)
                          + sizeof(struct usbdevfs_iso_packet_desc) * (size_t) packets);
@@ -401,12 +341,8 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         c->urbs[i] = u;
         c->buffers[i] = buf;
         if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
-            if (c->subErr == 0) {
-                c->subErr = errno;
-            }
             set_error("submit urb");
-            LOGE("submit urb %d/%d (packets=%d, len=%d) failed: %s", i, numUrbs, packets,
-                 bufSize, strerror(errno));
+            LOGE("submit urb %d (packets=%d) failed: %s", i, packets, strerror(errno));
             break;
         }
         submitted++;
@@ -478,27 +414,20 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     /* 带宽/内存不足时逐级退让：包数、URB 数逐级减半再试 */
     int attempts = 0;
     int submitted = 0;
-    int best = 0;
-    int packetsTry[5] = {packets, packets / 2, packets / 2, packets / 4, 2};
-    int urbsTry[5] = {numUrbs, numUrbs, numUrbs / 2, 4, 2};
-    for (int i = 0; i < 5; i++) {
+    int packetsTry[4] = {packets, packets / 2, 2, 1};
+    int urbsTry[4] = {numUrbs, numUrbs / 2, 4, 2};
+    for (int i = 0; i < 4 && submitted <= 0; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
         int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
         attempts++;
         submitted = alloc_and_submit(c, p, n);
-        if (submitted == n) {
-            break;                    /* 整批提交成功 */
+        if (submitted <= 0) {
+            free_urbs(c);
+            free(c->urbs);
+            free(c->buffers);
+            c->urbs = NULL;
+            c->buffers = NULL;
         }
-        if (submitted > best) {
-            best = submitted;
-        }
-        /* 不完整的提交没意义（等时带宽不够等于没画面），整批退掉重试 */
-        free_urbs(c);
-        free(c->urbs);
-        free(c->buffers);
-        c->urbs = NULL;
-        c->buffers = NULL;
-        submitted = 0;
     }
     if (submitted <= 0) {
         if (g_lastError[0] == '\0') {
@@ -516,9 +445,8 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     }
     c->threadStarted = 1;
     g_ctx = c;
-    LOGI("started ep=0x%02x packet=%d urbs=%d packets=%d bulk=%d attempts=%d subErr=%d",
-         ep, maxPacket, submitted, c->packets, c->bulk, attempts, c->subErr);
-    (void) best;
+    LOGI("started ep=0x%02x packet=%d urbs=%d packets=%d bulk=%d attempts=%d",
+         ep, maxPacket, submitted, c->packets, c->bulk, attempts);
     return submitted;
 }
 
@@ -544,7 +472,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[18] = {0};
+    jint values[9] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -555,18 +483,9 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[6] = g_ctx->resync;
         values[7] = g_ctx->bulkHdr;
         values[8] = g_ctx->loose;
-        values[9] = g_ctx->subErr;
-        values[10] = g_ctx->isoPkts;
-        values[11] = (jint) (g_ctx->isoBytes >> 10);
-        values[12] = g_ctx->eofs;
-        values[13] = g_ctx->aligned;
-        values[14] = g_ctx->pendingLen;
-        values[15] = g_ctx->lastDropPending;
-        values[16] = g_ctx->stageLen;
-        values[17] = g_ctx->relaxed;
     }
-    jintArray arr = (*env)->NewIntArray(env, 18);
-    (*env)->SetIntArrayRegion(env, arr, 0, 18, values);
+    jintArray arr = (*env)->NewIntArray(env, 9);
+    (*env)->SetIntArrayRegion(env, arr, 0, 9, values);
     return arr;
 }
 
