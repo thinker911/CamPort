@@ -16,9 +16,10 @@ public final class Prefs {
     public static final String MIRROR_MODE = "mirror_mode";   // -1 自动 0 手动
     public static final String MIRROR_H = "mirror_h";
     public static final String MIRROR_V = "mirror_v";
-    public static final String ROTATION = "rotation";   // 0 90 180 270
+    public static final String ROTATION = "rotation";   // 0..270，5° 一档
     public static final String WATERMARK = "watermark";
     public static final String AUTO_RECONNECT = "auto_reconnect";
+    public static final String STATS = "stats";               // 左上角帧率信息常显
 
     private Prefs() {
     }

@@ -51,9 +51,19 @@ public class MainActivity extends Activity {
     private UvcSession session;
     private String sessionDevice;
 
-    private boolean statsVisible = true;
     private long lastStartAt;
     private DeviceScanner.Dev currentDev;
+
+    /** 进程启动时刻：冷启动后系统授权要一两秒才写回，这段时间要持续复查 */
+    private long bootAt;
+    private int startAttempts;
+    private int currentRotation = 0;
+
+    /** 拍照：置位后由下一帧取走并落盘 */
+    private volatile boolean photoWanted;
+    private Recorder recorder;
+    private final java.util.concurrent.ExecutorService photoPool =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
 
     /** 镜像：自动模式下内窥镜（等时设备）默认左右镜像，采集卡不镜像；手动按两个开关走 */
     private void applyMirror(DeviceScanner.Dev dev) {
@@ -111,13 +121,21 @@ public class MainActivity extends Activity {
         }
 
         videoHost = findViewById(R.id.videoHost);
+        bootAt = SystemClock.elapsedRealtime();
         rotateArc = findViewById(R.id.rotateArc);
-        rotateArc.setDegrees(Prefs.getInt(this, Prefs.ROTATION, 0));
-        rotateArc.setListener(deg -> {
+        currentRotation = Prefs.getInt(this, Prefs.ROTATION, 0);
+        rotateArc.setDegrees(currentRotation);
+        rotateArc.setListener((deg, commit) -> {
+            currentRotation = deg;
             if (renderer != null) {
                 renderer.setRotation(deg);
             }
-            Prefs.setInt(this, Prefs.ROTATION, deg);
+            if (surface != null) {
+                surface.requestRender();      /* 拖动过程中就直接转画面 */
+            }
+            if (commit) {
+                Prefs.setInt(this, Prefs.ROTATION, deg);
+            }
         });
         emptyState = findViewById(R.id.emptyState);
         capsuleBar = findViewById(R.id.capsuleBar);
@@ -135,11 +153,8 @@ public class MainActivity extends Activity {
         videoHost.addView(surface, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        findViewById(R.id.capCamera).setOnClickListener(v -> hint("拍照还在接最后一段，先看画面"));
-        findViewById(R.id.capFps).setOnClickListener(v -> {
-            statsVisible = !statsVisible;
-            stats.setVisibility(statsVisible ? View.VISIBLE : View.GONE);
-        });
+        findViewById(R.id.capCamera).setOnClickListener(v -> takePhoto());
+        findViewById(R.id.capRecord).setOnClickListener(v -> toggleRecord());
         findViewById(R.id.capRotate).setOnClickListener(v -> toggleRotateArc());
         findViewById(R.id.capSettings).setOnClickListener(v -> openSettings());
 
@@ -207,6 +222,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         stopSession();
+        photoPool.shutdownNow();
         try {
             unregisterReceiver(hotplug);
         } catch (Throwable ignored) {
@@ -237,6 +253,54 @@ public class MainActivity extends Activity {
 
     private void openSettings() {
         startActivity(new Intent(this, SettingsActivity.class));
+    }
+
+    // ---------------- 拍照 / 录像 ----------------
+
+    private void takePhoto() {
+        if (session == null) {
+            hint("还没开流，先等画面出来");
+            return;
+        }
+        photoWanted = true;
+        hint("已抓取当前帧");
+    }
+
+    private void toggleRecord() {
+        if (recorder != null) {
+            Recorder rec = recorder;
+            recorder = null;
+            String name = rec.stop();
+            setRecordingUi(false);
+            hint(name == null ? "录像已停止" : "已保存 " + name);
+            return;
+        }
+        if (session == null) {
+            hint("还没开流，先等画面出来");
+            return;
+        }
+        Recorder rec = new Recorder();
+        try {
+            rec.start(this, session.width(), session.height(), 30, currentRotation);
+        } catch (Throwable t) {
+            hint("录像启动失败：" + (t.getMessage() == null ? "编码器不可用" : t.getMessage()));
+            return;
+        }
+        recorder = rec;
+        setRecordingUi(true);
+        hint("开始录制");
+    }
+
+    private void setRecordingUi(boolean on) {
+        View btn = findViewById(R.id.capRecord);
+        if (btn == null) {
+            return;
+        }
+        btn.setBackgroundResource(on ? R.drawable.bg_capsule_rec : R.drawable.bg_capsule);
+        if (btn instanceof android.widget.ImageButton) {
+            ((android.widget.ImageButton) btn)
+                    .setImageResource(on ? R.drawable.ic_cap_record_on : R.drawable.ic_cap_record);
+        }
     }
 
     // ---------------- 采集会话 ----------------
@@ -278,9 +342,12 @@ public class MainActivity extends Activity {
             return;
         }
 
-        long sinceAttach = SystemClock.elapsedRealtime() - lastAttachAt;
-        if (sinceAttach < 1600) {
-            /* 刚插上：系统会自己把「默认应用」的授权写回来，先等着，不要叠一个自己的弹窗 */
+        long now2 = SystemClock.elapsedRealtime();
+        boolean justAttached = now2 - lastAttachAt < 1600;
+        /* 冷启动（退出再进）时系统可能还没把授权写回，同样等一小段再催 */
+        boolean justBooted = now2 - bootAt < 2500 && startAttempts == 0;
+        if (justAttached || justBooted) {
+            /* 刚插上/刚启动：系统会自己把「默认应用」的授权写回来，先等着，不要叠一个自己的弹窗 */
             statLine2.setText("等待系统授权…");
             ui.postDelayed(this::refresh, 300);
             return;
@@ -323,6 +390,25 @@ public class MainActivity extends Activity {
                 if (r == null || s == null) {
                     return;
                 }
+                if (photoWanted) {
+                    /* 取流缓冲是复用的，必须在当帧拷走再交给后台存 */
+                    photoWanted = false;
+                    final byte[] copy = data.clone();
+                    final int len = length;
+                    final int fw = width;
+                    final int fh = height;
+                    final int rot = currentRotation;
+                    photoPool.execute(() -> {
+                        String saved = MediaSink.saveJpeg(MainActivity.this, copy, len, fw, fh, rot);
+                        runOnUiThread(() -> hint(saved == null
+                                ? "保存失败，检查存储权限"
+                                : "已保存 " + saved));
+                    });
+                }
+                Recorder rec = recorder;
+                if (rec != null && rec.isRunning()) {
+                    rec.offer(data, length);
+                }
                 r.pushFrame(data, length, width, height);
                 s.requestRender();
             }
@@ -347,6 +433,7 @@ public class MainActivity extends Activity {
 
         try {
             session.start();
+            startAttempts = 0;
             runningSignature = streamSignature();
             emptyState.setVisibility(View.GONE);
             if (session != null) {
@@ -355,13 +442,32 @@ public class MainActivity extends Activity {
         } catch (UvcSession.Failure failure) {
             String reason = failure.getMessage();
             stopSession();
+            startAttempts++;
+            if (startAttempts <= 2) {
+                /* 上一进程可能还没把接口放干净，退避后再试一次 */
+                statLine1.setText("正在重连…");
+                statLine2.setText(reason == null ? "" : reason);
+                ui.postDelayed(this::refresh, 600L * startAttempts);
+                return;
+            }
             statLine1.setText("开流失败");
             statLine2.setText(reason == null ? "" : reason);
+            statLine2.setOnClickListener(v -> {
+                startAttempts = 0;
+                permissionAsked.clear();
+                refresh();
+            });
             emptyState.setVisibility(View.VISIBLE);
         }
     }
 
     private void stopSession() {
+        if (recorder != null) {
+            Recorder rec = recorder;
+            recorder = null;
+            rec.stop();
+            setRecordingUi(false);
+        }
         if (session != null) {
             try {
                 session.stop();
@@ -374,8 +480,16 @@ public class MainActivity extends Activity {
 
     private void applyViewPrefs() {
         if (renderer != null) {
-            renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
+            currentRotation = Prefs.getInt(this, Prefs.ROTATION, 0);
+            renderer.setRotation(currentRotation);
             applyMirror(currentDev);
+        }
+        if (stats != null) {
+            stats.setVisibility(Prefs.getBool(this, Prefs.STATS, true)
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (rotateArc != null && !rotateArc.isShown()) {
+            rotateArc.setDegrees(currentRotation);
         }
     }
 

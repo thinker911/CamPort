@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 录制中：红环 + 红色实心方块，光心 y=12 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.4,12 a7.6,7.6 0 1,0 15.2,0 a7.6,7.6 0 1,0 -15.2,0"
+        android:strokeColor="#FF5D5D"
+        android:strokeWidth="1.7" />
+    <path
+        android:fillColor="#FF5D5D"
+        android:pathData="M9.2,9.2 h5.6 v5.6 h-5.6 z" />
+</vector>

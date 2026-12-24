@@ -79,10 +79,10 @@
 
     <com.thinker91130.camport.RotateArcView
         android:id="@+id/rotateArc"
-        android:layout_width="236dp"
-        android:layout_height="116dp"
+        android:layout_width="292dp"
+        android:layout_height="188dp"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="76dp"
+        android:layout_marginBottom="74dp"
         android:visibility="gone" />
 
     <LinearLayout
@@ -106,16 +106,16 @@
             android:src="@drawable/ic_cap_camera" />
 
         <ImageButton
-            android:id="@+id/capFps"
+            android:id="@+id/capRecord"
             android:layout_width="64dp"
             android:layout_height="40dp"
             android:layout_marginEnd="6dp"
             android:layout_marginStart="6dp"
             android:background="@drawable/bg_capsule"
-            android:contentDescription="帧率信息"
+            android:contentDescription="录像"
             android:padding="9dp"
             android:scaleType="fitCenter"
-            android:src="@drawable/ic_cap_fps" />
+            android:src="@drawable/ic_cap_record" />
 
         <ImageButton
             android:id="@+id/capRotate"

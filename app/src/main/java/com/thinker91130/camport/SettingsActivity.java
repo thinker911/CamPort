@@ -177,8 +177,9 @@ public class SettingsActivity extends Activity {
 
     private View switchCard() {
         LinearLayout card = card();
-        addSwitchRow(card, "录像", "启动录像功能", Prefs.getBool(this, Prefs.RECORD, false),
-                (b, checked) -> Prefs.setBool(this, Prefs.RECORD, checked), false);
+        addSwitchRow(card, "帧率信息", "左上角显示帧率、分辨率与丢帧", 
+                Prefs.getBool(this, Prefs.STATS, true),
+                (b, checked) -> Prefs.setBool(this, Prefs.STATS, checked), false);
         boolean auto = Prefs.getInt(this, Prefs.MIRROR_MODE, -1) != 0;
         addSwitchRow(card, "镜像设置", "自动：内窥镜左右镜像，采集卡不镜像",
                 auto, (b, checked) -> {
@@ -212,8 +213,26 @@ public class SettingsActivity extends Activity {
                 Prefs.setInt(this, Prefs.ORIENTATION, index), false);
 
         int rotation = Prefs.getInt(this, Prefs.ROTATION, 0);
-        addSegmentRow(card, "画面旋转", new String[]{"0°", "90°", "180°", "270°"},
-                rotation / 90, index -> Prefs.setInt(this, Prefs.ROTATION, index * 90), true);
+        divider(card);
+        LinearLayout rotRow = row();
+        LinearLayout rotTexts = new LinearLayout(this);
+        rotTexts.setOrientation(LinearLayout.VERTICAL);
+        TextView rotTitle = new TextView(this);
+        rotTitle.setText("画面旋转");
+        rotTitle.setTextColor(0xFFE6EDF3);
+        rotTitle.setTextSize(13f);
+        rotTexts.addView(rotTitle);
+        TextView rotDesc = new TextView(this);
+        rotDesc.setText("当前 " + rotation + "° · 主界面第三枚按钮里拖动调节，5° 一档");
+        rotDesc.setTextColor(0xFF8A97A3);
+        rotDesc.setTextSize(11f);
+        LinearLayout.LayoutParams rotLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rotLp.topMargin = dp(3);
+        rotTexts.addView(rotDesc, rotLp);
+        rotRow.addView(rotTexts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(rotRow);
         return card;
     }
 

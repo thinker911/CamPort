@@ -16,10 +16,15 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
                     + "uniform vec2 uScale;\n"
                     + "uniform mat2 uRot;\n"
                     + "uniform vec2 uFlip;\n"
+                    + "uniform float uAspect;\n"
                     + "void main() {\n"
                     + "  vec2 t = aPos * 0.5 + 0.5;\n"
                     + "  vTex = vec2(uFlip.x < 0.0 ? 1.0 - t.x : t.x, uFlip.y < 0.0 ? 1.0 - t.y : t.y);\n"
-                    + "  gl_Position = vec4(uRot * (aPos * uScale), 0.0, 1.0);\n"
+                    + "  vec2 p = aPos * uScale;\n"
+                    + "  p.x *= uAspect;\n"          /* 换到像素等比的坐标系 */
+                    + "  p = uRot * p;\n"
+                    + "  p.x /= uAspect;\n"
+                    + "  gl_Position = vec4(p, 0.0, 1.0);\n"
                     + "}\n";
 
     private static final String FRAGMENT_SHADER =
@@ -56,6 +61,7 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
     private int uScale;
     private int uRot;
     private int uFlip;
+    private int uAspect;
     private int uY;
     private int uUV;
     private int texY;
@@ -135,6 +141,7 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         uScale = GLES20.glGetUniformLocation(program, "uScale");
         uRot = GLES20.glGetUniformLocation(program, "uRot");
         uFlip = GLES20.glGetUniformLocation(program, "uFlip");
+        uAspect = GLES20.glGetUniformLocation(program, "uAspect");
         uY = GLES20.glGetUniformLocation(program, "uY");
         uUV = GLES20.glGetUniformLocation(program, "uUV");
 
@@ -206,41 +213,24 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
 
         GLES20.glUseProgram(program);
 
-        float iw = w;
-        float ih = h;
         int rotate = rotation;
-        if (rotate == 90 || rotate == 270) {
-            float swap = iw;
-            iw = ih;
-            ih = swap;
-        }
-        float viewAspect = viewWidth / (float) viewHeight;
-        float imageAspect = iw / ih;
-        float sx = 1f;
-        float sy = 1f;
-        if (imageAspect > viewAspect) {
-            sy = viewAspect / imageAspect;
-        } else {
-            sx = imageAspect / viewAspect;
-        }
+        double rad = Math.toRadians(rotate);
+        float cosT = (float) Math.cos(rad);
+        float sinT = (float) Math.sin(rad);
+
+        /* 旋转后的外接矩形：等比缩放到视图里，任意角度都完整可见 */
+        float boxW = Math.abs(w * cosT) + Math.abs(h * sinT);
+        float boxH = Math.abs(w * sinT) + Math.abs(h * cosT);
+        float k = Math.min(viewWidth / boxW, viewHeight / boxH);
+        float sx = w * k / viewWidth;
+        float sy = h * k / viewHeight;
 
         GLES20.glUniform2f(uScale, sx, sy);
-
-        float[] rot;
-        switch (rotate) {
-            case 90:
-                rot = new float[]{0f, -1f, 1f, 0f};
-                break;
-            case 180:
-                rot = new float[]{-1f, 0f, 0f, -1f};
-                break;
-            case 270:
-                rot = new float[]{0f, 1f, -1f, 0f};
-                break;
-            default:
-                rot = new float[]{1f, 0f, 0f, 1f};
-                break;
+        if (uAspect >= 0) {
+            GLES20.glUniform1f(uAspect, viewWidth / (float) viewHeight);
         }
+        /* 顺时针为正，与旧的四档矩阵一致 */
+        float[] rot = new float[]{cosT, -sinT, sinT, cosT};
         GLES20.glUniformMatrix2fv(uRot, 1, false, rot, 0);
         if (uFlip >= 0) {
             GLES20.glUniform2f(uFlip, mirrorH ? -1f : 1f, mirrorV ? -1f : 1f);
