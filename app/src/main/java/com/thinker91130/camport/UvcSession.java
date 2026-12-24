@@ -39,8 +39,22 @@ public final class UvcSession {
     private UsbDeviceConnection connection;
     private UsbInterface streamInterface;
     private UsbInterface altZeroInterface;
+    /** 全局会话世代：新一代会话启动后，旧会话的取流线程必须自杀，避免两个线程抢同一个 native 上下文 */
+    private static final java.util.concurrent.atomic.AtomicInteger SESSION_GEN =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private final Object nativeLock = new Object();
+    private int gen;
     private Thread worker;
     private volatile boolean running;
+    private int nativeFd;
+    private int nativeEp;
+    private int nativePayload;
+    private int nativeFrameCap;
+    private int nativePackets;
+    private int nativeBulkPayload;
+    private boolean nativeBulk;
+    private volatile int urbs;
     private int width;
     private int height;
     private String state = "";
@@ -197,11 +211,16 @@ public final class UvcSession {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
 
-        /* 等时用 16：实测 32 会把 iso 调度压出丢包（pktErr 一路涨），画面就卡 */
-        int urbs = bulk ? 24 : 16;
-        int packets = bulk ? 0 : 16;
-        int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
-                maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
+        /* 等时回到 32（0.3.16 实测流畅的基线），pktErr 涨太快时再自动降档 */
+        nativeFd = connection.getFileDescriptor();
+        nativeEp = streamEp.getAddress();
+        nativePayload = maxPayload;
+        nativeFrameCap = frameSize;
+        nativePackets = bulk ? 0 : 16;
+        nativeBulkPayload = bulk ? negotiatedPayload : 0;
+        nativeBulk = bulk;
+        gen = SESSION_GEN.incrementAndGet();
+        int started = startNative(bulk ? 24 : 32);
         if (started <= 0) {
             String err = safeLastError();
             if (!err.isEmpty()) {
@@ -225,12 +244,17 @@ public final class UvcSession {
 
     public void stop() {
         running = false;
+        SESSION_GEN.incrementAndGet();   /* 让本会话线程立刻失效 */
         Thread t = worker;
         worker = null;
         if (t != null) {
             try {
-                t.join(600);
+                t.join(1200);
             } catch (InterruptedException ignored) {
+            }
+            if (t.isAlive()) {
+                Diag.log(context, "取流线程未按时退出，强制断开");
+                t.interrupt();
             }
         }
         try {
@@ -404,6 +428,17 @@ public final class UvcSession {
                 | ((buf[offset + 2] & 0xFF) << 16) | ((buf[offset + 3] & 0xFF) << 24);
     }
 
+    private int startNative(int urbsToUse) {
+        synchronized (nativeLock) {
+            int started = UvcIsoc.start(nativeFd, nativeEp, nativePayload, nativeFrameCap,
+                    urbsToUse, nativePackets, nativeBulkPayload, nativeBulk);
+            if (started > 0) {
+                urbs = urbsToUse;
+            }
+            return started;
+        }
+    }
+
     private static int at(int[] a, int i) {
         return a != null && i < a.length ? a[i] : -1;
     }
@@ -425,7 +460,9 @@ public final class UvcSession {
         long lastStat = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
-        while (running) {
+        int lastPktErr = -1;
+        int hotWindows = 0;
+        while (running && gen == SESSION_GEN.get()) {
             int n = UvcIsoc.poll(buffer);
             long now = SystemClock.elapsedRealtime();
 
