@@ -182,108 +182,52 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
 /* 批量：一个传输里可能塞多个 payload，也可能把一个 payload 截断到两个传输。
    头和数据的长度都不能靠猜：先用「同长度头 + 固定步长 3 连」把对齐点锁住，
    锁定后按实测的头长推进；锁不住时记 loose 并宽松推进，保证有画面可用于诊断。 */
-static int bulk_lock_at(uvc_t *c, int off) {
-    /* 返回该位置是否为一个可信的 payload 头：连续 3 个头都在同一 stride 上 */
-    int hl = c->stage[off];
-    if (hl < 2 || hl > 12) {
-        return 0;
-    }
-    int stride = hl + c->bulkPayload;
-    long p1 = (long) off + stride;
-    if (p1 + 1 >= c->stageLen) {
-        return -1;                    /* 数据还不够判断，等下一批 */
-    }
-    if (c->stage[p1] != hl) {
-        return 0;
-    }
-    long p2 = p1 + stride;
-    if (p2 + 1 < c->stageLen && c->stage[p2] != hl) {
-        return 0;
-    }
-    return 1;
-}
-
 static void drain_bulk(uvc_t *c) {
     int off = 0;
     while (c->stageLen - off >= 2) {
         unsigned char *p = c->stage + off;
+        int raw = p[0];
 
-        if (c->bulkHdr == 0) {
-            /* 还没锁定头长：在当前位置附近找一个 3 连可信头 */
-            int locked = 0;
-            for (int k = 0; k <= 4096 && off + k + 1 < c->stageLen; k++) {
-                int r = bulk_lock_at(c, off + k);
-                if (r < 0) {
-                    break;            /* 等更多数据 */
-                }
-                if (r == 1) {
-                    off += k;
-                    c->bulkHdr = c->stage[off];
-                    c->pendingLen = 0;
-                    c->hasFid = 0;
-                    locked = 1;
+        if (raw < 2 || raw > 12) {
+            /* 这个位置不是合法 payload 头：位置已经错开，残帧作废并向后找下一个合法头 */
+            c->resync++;
+            c->pendingLen = 0;
+            c->hasFid = 0;
+            int found = -1;
+            for (int k = 1; k <= 64 && off + k + 1 < c->stageLen; k++) {
+                int h = c->stage[off + k];
+                if (h >= 2 && h <= 12) {
+                    found = k;
                     break;
                 }
             }
-            if (!locked) {
-                c->lockTries++;
-                if (c->stageLen - off > (c->bulkPayload + 12) * 2 || c->lockTries > 6) {
-                    /* 迟迟锁不住：先宽松推进，保证有画面可用于诊断 */
-                    c->loose++;
-                    int guess = c->stage[off];
-                    c->bulkHdr = (guess >= 2 && guess <= 12) ? guess : 2;
-                    c->pendingLen = 0;
-                    c->hasFid = 0;
-                    continue;
-                }
-                break;
+            if (found < 0) {
+                c->loose++;
+                break;              /* 等更多数据再判断 */
             }
+            off += found;
             continue;
-        }
-
-        int hl = p[0];
-        if (hl != c->bulkHdr) {
-            /* 头长对不上：可能是被截断的残 payload 或错位，向后重找对齐点 */
-            int relocked = 0;
-            for (int k = 1; k <= 4096 && off + k + 1 < c->stageLen; k++) {
-                int r = bulk_lock_at(c, off + k);
-                if (r < 0) {
-                    break;
-                }
-                if (r == 1) {
-                    c->resync++;
-                    c->pendingLen = 0;
-                    c->hasFid = 0;
-                    off += k;
-                    relocked = 1;
-                    break;
-                }
-            }
-            if (relocked) {
-                continue;
-            }
-            if (c->stageLen - off < (c->bulkPayload + 12) * 4) {
-                break;                /* 等更多数据再判断 */
-            }
-            /* 长时间锁不住：宽松推进，保证还能出画面 */
-            c->loose++;
-            hl = (c->bulkHdr >= 2 && c->bulkHdr <= 12) ? c->bulkHdr : 2;
         }
 
         int fid = 0;
         int eof = 0;
-        int hlen = parse_header(p, c->stageLen - off, &fid, &eof);
-        if (hl != c->bulkHdr) {
-            hlen = hl;
+        int hl = parse_header(p, c->stageLen - off, &fid, &eof);
+        if (c->bulkHdr == 0) {
+            c->bulkHdr = hl;
         }
-        int avail = c->stageLen - off - hlen;
+        /* dwMaxPayloadTransferSize 是整条 payload 的上限，头在这条里面：
+           所以每条携带的数据 = 总长 - 头长，帧尾那条只剩剩余量 */
+        int per = c->bulkPayload - hl;
+        if (per <= 0) {
+            break;
+        }
         int remaining = c->frameCap - c->pendingLen;
-        int per = remaining < c->bulkPayload ? remaining : c->bulkPayload;
-        if (avail < per) {
-            break;                    /* 这个 payload 还没收全 */
+        int take = per < remaining ? per : remaining;
+        if (c->stageLen - off - hl < take) {
+            break;                  /* 这条 payload 还没收全 */
         }
-        accept_payload(c, p + hlen, per, fid, eof);
-        off += hlen + per;
+        accept_payload(c, p + hl, take, fid, eof);
+        off += hl + take;
     }
     if (off > 0) {
         c->stageLen -= off;
