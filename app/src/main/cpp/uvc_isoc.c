@@ -49,6 +49,7 @@ typedef struct {
     int stageCap;
     int pktErr;
     int strictEof;
+    int resync;
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -165,44 +166,63 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
     accept_payload(c, data + hl, len - hl, fid, eof);
 }
 
-/* 批量：一个传输里可能塞多个 payload，也可能把一个 payload 截断到两个传输，
-   统一先落进暂存区，再按「每 payload 固定 bulkPayload 字节（帧尾按剩余量）」切分 */
+/* 批量：一个传输里可能塞多个 payload，也可能把一个 payload 截断到两个传输。
+   这颗采集卡实测 wire 上每个 payload = 2 字节头 + dwMaxPayloadTransferSize 字节数据，
+   但传输边界不一定落在 payload 边界上，所以按「固定 payload 长度」推进，
+   并在每次推进前验证下一个位置确实是合法头；不合法就重找对齐点，绝不拿错位数据出图。 */
 static void drain_bulk(uvc_t *c) {
     int off = 0;
+    int stride = c->bulkPayload + 2;
     while (c->stageLen - off >= 2) {
-        int fid = 0;
-        int eof = 0;
-        const unsigned char *p = c->stage + off;
-        int hl = parse_header(p, c->stageLen - off, &fid, &eof);
-        if (hl <= 0) {
-            break;
-        }
-        int avail = c->stageLen - off - hl;
-        int per = c->bulkPayload >= 512 ? c->bulkPayload : avail;
-
-        if (!c->aligned) {
-            /* 未对齐：整段跳过，只找带 EOF 的 payload */
-            int skip = avail < per ? avail : per;
-            if (avail < per && !eof) {
-                break;      /* 数据还没收全，等下一个传输 */
+        unsigned char *p = c->stage + off;
+        if (p[0] != 2) {
+            /* 错位：向后找满足「三连 stride」的可信头，避免把图像数据里的 0x02 当真 */
+            int found = -1;
+            for (int k = 1; k <= stride && off + k + 2 < c->stageLen; k++) {
+                if (c->stage[off + k] != 2) {
+                    continue;
+                }
+                long p1 = (long) off + k + stride;
+                long p2 = p1 + stride;
+                if (p1 + 1 >= c->stageLen) {
+                    break;               /* 数据不够，等下一批 */
+                }
+                if (c->stage[p1] != 2) {
+                    continue;
+                }
+                if (p2 + 1 < c->stageLen && c->stage[p2] != 2) {
+                    continue;
+                }
+                found = k;
+                break;
             }
-            if (eof) {
-                c->aligned = 1;
-                c->hasFid = 1;
-                c->lastFid = fid;
-                c->pendingLen = 0;
+            if (found < 0) {
+                if (c->stageLen - off > stride * 3) {
+                    /* 攒够了还找不到头：整段作废，下一帧重新对齐 */
+                    c->resync++;
+                    c->drops++;
+                    c->pendingLen = 0;
+                    off = c->stageLen;
+                }
+                break;
             }
-            off += hl + skip;
+            c->resync++;
+            c->pendingLen = 0;
+            off += found;
             continue;
         }
 
+        int fid = 0;
+        int eof = 0;
+        int hl = parse_header(p, c->stageLen - off, &fid, &eof);
+        int avail = c->stageLen - off - hl;
         int remaining = c->frameCap - c->pendingLen;
-        int take = per < remaining ? per : remaining;
-        if (avail < take) {
-            break;      /* 等更多数据 */
+        int per = remaining < c->bulkPayload ? remaining : c->bulkPayload;
+        if (avail < per) {
+            break;                      /* 这个 payload 还没收全 */
         }
-        accept_payload(c, p + hl, take, fid, eof);
-        off += hl + take;
+        accept_payload(c, p + hl, per, fid, eof);
+        off += hl + per;
     }
     if (off > 0) {
         c->stageLen -= off;
@@ -497,7 +517,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[6] = {0, 0, 0, 0, 0, 0};
+    jint values[7] = {0, 0, 0, 0, 0, 0, 0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -505,9 +525,10 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[3] = g_ctx->pktErr;
         values[4] = g_ctx->xferCount > 0 ? (int) (g_ctx->xferSum / g_ctx->xferCount) : 0;
         values[5] = g_ctx->xferMax;
+        values[6] = g_ctx->resync;
     }
-    jintArray arr = (*env)->NewIntArray(env, 6);
-    (*env)->SetIntArrayRegion(env, arr, 0, 6, values);
+    jintArray arr = (*env)->NewIntArray(env, 7);
+    (*env)->SetIntArrayRegion(env, arr, 0, 7, values);
     return arr;
 }
 

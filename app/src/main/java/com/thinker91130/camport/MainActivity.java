@@ -65,6 +65,21 @@ public class MainActivity extends Activity {
     private final java.util.concurrent.ExecutorService photoPool =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
+    /** 取流线程只做一次拷贝，YUV 拆平面与上传交给搬运线程，1080p60 才喂得过来 */
+    private static final class Shot {
+        byte[] data;
+        int len;
+        int w;
+        int h;
+    }
+
+    private final java.util.concurrent.ArrayBlockingQueue<Shot> pumpQueue =
+            new java.util.concurrent.ArrayBlockingQueue<>(2);
+    private final java.util.concurrent.ArrayBlockingQueue<Shot> pumpSpare =
+            new java.util.concurrent.ArrayBlockingQueue<>(4);
+    private volatile boolean pumping = true;
+    private Thread pumpThread;
+
     /** 镜像：自动模式下内窥镜（等时设备）默认左右镜像，采集卡不镜像；手动按两个开关走 */
     private void applyMirror(DeviceScanner.Dev dev) {
         if (renderer == null) {
@@ -174,6 +189,11 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
         }
 
+        pumping = true;
+        pumpThread = new Thread(this::pumpLoop, "camport-pump");
+        pumpThread.setPriority(Thread.NORM_PRIORITY - 1);
+        pumpThread.start();
+
         refresh();
     }
 
@@ -223,6 +243,11 @@ public class MainActivity extends Activity {
         super.onDestroy();
         stopSession();
         photoPool.shutdownNow();
+        pumping = false;
+        if (pumpThread != null) {
+            pumpThread.interrupt();
+            pumpThread = null;
+        }
         try {
             unregisterReceiver(hotplug);
         } catch (Throwable ignored) {
@@ -253,6 +278,48 @@ public class MainActivity extends Activity {
 
     private void openSettings() {
         startActivity(new Intent(this, SettingsActivity.class));
+    }
+
+    // ---------------- 帧搬运 ----------------
+
+    private void enqueueFrame(byte[] data, int length, int w, int h) {
+        int len = Math.min(length, data.length);
+        Shot shot = pumpSpare.poll();
+        if (shot == null || shot.data == null || shot.data.length != len) {
+            shot = new Shot();
+            shot.data = new byte[len];
+        }
+        System.arraycopy(data, 0, shot.data, 0, len);
+        shot.len = len;
+        shot.w = w;
+        shot.h = h;
+        if (!pumpQueue.offer(shot)) {
+            pumpSpare.offer(shot);       /* 队列满就丢这帧，绝不卡住取流线程 */
+        }
+    }
+
+    private void pumpLoop() {
+        while (pumping) {
+            Shot shot;
+            try {
+                shot = pumpQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (shot == null) {
+                continue;
+            }
+            YuvRenderer r = renderer;
+            GLSurfaceView gv = surface;
+            try {
+                if (r != null && gv != null && shot.len > 0) {
+                    r.pushFrame(shot.data, shot.len, shot.w, shot.h);
+                    gv.requestRender();
+                }
+            } catch (Throwable ignored) {
+            }
+            pumpSpare.offer(shot);
+        }
     }
 
     // ---------------- 拍照 / 录像 ----------------
@@ -409,8 +476,7 @@ public class MainActivity extends Activity {
                 if (rec != null && rec.isRunning()) {
                     rec.offer(data, length);
                 }
-                r.pushFrame(data, length, width, height);
-                s.requestRender();
+                enqueueFrame(data, length, width, height);
             }
 
             @Override

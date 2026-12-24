@@ -197,7 +197,8 @@ public final class UvcSession {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
 
-        int urbs = bulk ? 24 : 32;
+        /* 等时用 16：实测 32 会把 iso 调度压出丢包（pktErr 一路涨），画面就卡 */
+        int urbs = bulk ? 24 : 16;
         int packets = bulk ? 0 : 16;
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
@@ -430,7 +431,8 @@ public final class UvcSession {
                         + " errors=" + (st == null ? -1 : st[1])
                         + " drops=" + (st == null ? -1 : st[2])
                         + " pktErr=" + (st == null ? -1 : st[3])
-                        + " xfer=" + (st == null ? -1 : st[4]) + "/" + (st == null ? -1 : st[5]));
+                        + " xfer=" + (st == null ? -1 : st[4]) + "/" + (st == null ? -1 : st[5])
+                        + (st != null && st.length > 6 ? " resync=" + st[6] : ""));
             }
             if (now - windowStart >= 500) {
                 float fps = windowFrames * 1000f / (now - windowStart);
