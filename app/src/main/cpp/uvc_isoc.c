@@ -55,6 +55,13 @@ typedef struct {
     int xferCount;
     long long xferSum;
     int xferMax;
+    /* --- 批量专用：按固定步长切分 payload --- */
+    int stride;      /* 一条 payload 在端点上的总长（含头），默认 15720 */
+    int bulkOff;     /* 首条传输里第一个 payload 边界的偏移 */
+    int strideScore; /* 步长自校验的命中数 / 最多可校验数 */
+    int candScore[5];/* 各候选步长的命中数，打包进诊断 */
+    int scanDone;
+    int xferSeen;
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -168,10 +175,17 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
     accept_payload(c, data + hl, len - hl, fid, eof);
 }
 
-/* 批量：URB 缓冲按「一条 payload + 最大头」分配，所以一次传输大致就是一条 payload。
-   首字节是合法头（2..12）→ 剥头后剩余全是数据；不是合法头 → 说明上一条被截断，
-   整段都是续传数据。这样不依赖任何定长假设，也不会有跨传输错位。 */
-static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
+/* 批量：一颗 payload 在端点上的总长是固定的（实测 125,760 = 15,720 × 8，
+   即一条传输正好装 8 条 payload、每条 15,720 字节）。所以按固定步长切分：
+   每条头长从 p[0] 读，数据 = 步长 − 头长；帧尾那条只取剩余量。
+   步长不靠推算：开流后用首条大传输自校验（看第 k 个步长起点是否也像头），
+   把 stride / off / 分数 打进诊断；自校验不成立也照默认步长走，报告里能看到真实候选。 */
+static const int kStrideCand[5] = {15720, 15732, 15372, 15360, 15376};
+#define BULK_STRIDE_DEFAULT 15720
+#define BULK_BUF_SIZE 131072
+#define BULK_STAGE_CAP (BULK_STRIDE_DEFAULT + 64)
+
+static void feed_bulk_group(uvc_t *c, const unsigned char *p, int n) {
     if (n < 2) {
         return;
     }
@@ -193,12 +207,121 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
         }
         return;
     }
-    /* 不是合法头：上一条 payload 被截断，这段整段当数据续上 */
+    /* 这一组的起点不像头：按上一组被截断处理，整组当续传数据 */
     c->resync++;
     int remaining = c->frameCap - c->pendingLen;
     int dataLen = n < remaining ? n : remaining;
     if (dataLen > 0) {
         push_bytes(c, p, dataLen);
+    }
+}
+
+/* 用首条大传输给候选步长打分：起点像头、且每隔一个步长的位置也像头，才算对 */
+static void bulk_scan(uvc_t *c, const unsigned char *p, int n) {
+    int bestS = 0;
+    int bestOff = 0;
+    int bestScore = -1;
+    int i;
+    for (i = 0; i < 5; i++) {
+        int S = kStrideCand[i];
+        int maxK = 0;
+        for (int k = 1; k <= 8; k++) {
+            if ((long long) k * S < n) {
+                maxK = k;
+            }
+        }
+        int cBest = -1;
+        int cOff = 0;
+        if (maxK >= 4) {
+            int lim = S < 3072 ? S : 3072;   /* 起点只可能落在第一个步长内 */
+            for (int off = 0; off < lim; off++) {
+                unsigned char b = p[off];
+                if (b < 2 || b > 12) {
+                    continue;
+                }
+                int s = 0;
+                for (int k = 1; k <= maxK; k++) {
+                    long long idx = (long long) off + (long long) k * S;
+                    if (idx >= n) {
+                        break;
+                    }
+                    unsigned char q = p[idx];
+                    if (q >= 2 && q <= 12) {
+                        s++;
+                    }
+                }
+                if (s > cBest) {
+                    cBest = s;
+                    cOff = off;
+                }
+            }
+        }
+        c->candScore[i] = cBest > 0 ? cBest : 0;
+        if (cBest > bestScore) {
+            bestScore = cBest;
+            bestS = S;
+            bestOff = cOff;
+        }
+    }
+    c->scanDone = 1;
+    if (bestS > 0 && bestOff < bestS && bestScore >= 5) {
+        c->stride = bestS;
+        c->bulkOff = bestOff;
+    } else {
+        c->stride = BULK_STRIDE_DEFAULT;
+        c->bulkOff = 0;
+    }
+    c->strideScore = bestScore < 0 ? 0 : bestScore;
+    LOGI("bulk scan stride=%d off=%d score=%d cand=%d/%d/%d/%d/%d",
+         c->stride, c->bulkOff, c->strideScore,
+         c->candScore[0], c->candScore[1], c->candScore[2], c->candScore[3], c->candScore[4]);
+}
+
+static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
+    if (n < 2) {
+        return;
+    }
+    c->xferSeen++;
+    if (!c->scanDone) {
+        /* 攒到能覆盖 6 个步长的传输再定步长；连着 3 条都太短就直接用默认步长开跑 */
+        if (n >= c->stride * 6) {
+            bulk_scan(c, p, n);
+        } else if (c->xferSeen >= 3) {
+            c->scanDone = 1;
+            c->stride = BULK_STRIDE_DEFAULT;
+            c->bulkOff = 0;
+            c->strideScore = -1;
+        } else {
+            return;
+        }
+        /* 扫描用的这条：跳过边界之前的残字节，从第一个 payload 边界开始收 */
+        if (c->bulkOff > 0) {
+            if (c->bulkOff >= n) {
+                return;
+            }
+            p += c->bulkOff;
+            n -= c->bulkOff;
+        }
+    }
+    /* 按步长推进；跨传输的那条留在 stage 里等下一段补齐 */
+    while (n > 0) {
+        int room = c->stride - c->stageLen;
+        if (room <= 0) {
+            room = 1;
+        }
+        int take = n < room ? n : room;
+        if (c->stage != NULL && c->stageLen + take <= c->stageCap) {
+            memcpy(c->stage + c->stageLen, p, (size_t) take);
+            c->stageLen += take;
+        }
+        p += take;
+        n -= take;
+        if (c->stageLen >= c->stride) {
+            if (c->stage != NULL) {
+                feed_bulk_group(c, c->stage, c->stride);
+            }
+            c->stageLen = 0;
+        }
     }
 }
 
@@ -305,10 +428,9 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
     int bufSize;
     if (c->bulk) {
         urbSize = (int) sizeof(struct usbdevfs_urb);
-        /* 缓冲只装一条 payload（数据上限 + 最大 12 字节头）：
-           内核按「填满或短包」完成传输，于是每次传输都从 payload 边界开始，
-           不再需要任何定长切分假设 */
-        bufSize = (c->bulkPayload > 0 ? c->bulkPayload : 15360) + 16;
+        /* 这颗采集卡不接受小缓冲（15,376 时每次传输只回 12 字节、URB 大面积报错），
+           必须用 128KB：实测一次传输 ≈125,760 = 15,720 × 8，靠步长切分处理跨传输的残段 */
+        bufSize = BULK_BUF_SIZE;
     } else {
         urbSize = (int) (sizeof(struct usbdevfs_urb)
                          + sizeof(struct usbdevfs_iso_packet_desc) * (size_t) packets);
@@ -410,6 +532,16 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         release_ctx(c);
         return -6;
     }
+    if (c->bulk) {
+        c->stride = BULK_STRIDE_DEFAULT;
+        c->stageCap = BULK_STAGE_CAP;
+        c->stageLen = 0;
+        c->stage = (unsigned char *) malloc((size_t) c->stageCap);
+        if (c->stage == NULL) {
+            release_ctx(c);
+            return -6;
+        }
+    }
 
     /* 带宽/内存不足时逐级退让：包数、URB 数逐级减半再试 */
     int attempts = 0;
@@ -472,7 +604,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[9] = {0};
+    jint values[13] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -483,9 +615,25 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[6] = g_ctx->resync;
         values[7] = g_ctx->bulkHdr;
         values[8] = g_ctx->loose;
+        values[9] = g_ctx->stride;
+        values[10] = g_ctx->bulkOff;
+        values[11] = g_ctx->strideScore;
+        /* 五个候选步长的命中数打包（每个 4 bit），便于一行看清真实步长 */
+        int packed = 0;
+        for (int i = 0; i < 5; i++) {
+            int s = g_ctx->candScore[i];
+            if (s < 0) {
+                s = 0;
+            }
+            if (s > 15) {
+                s = 15;
+            }
+            packed |= s << (i * 4);
+        }
+        values[12] = packed;
     }
-    jintArray arr = (*env)->NewIntArray(env, 9);
-    (*env)->SetIntArrayRegion(env, arr, 0, 9, values);
+    jintArray arr = (*env)->NewIntArray(env, 13);
+    (*env)->SetIntArrayRegion(env, arr, 0, 13, values);
     return arr;
 }
 

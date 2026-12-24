@@ -44,6 +44,7 @@ public final class UvcSession {
             new java.util.concurrent.atomic.AtomicInteger();
     private int gen;
     private volatile int urbs;
+    private volatile boolean bulkMode;   /* 仅用于诊断行区分通路，不参与取流逻辑 */
     private Thread worker;
     private volatile boolean running;
     private int width;
@@ -205,6 +206,7 @@ public final class UvcSession {
         int urbs = bulk ? 24 : 32;
         int packets = bulk ? 0 : 16;
         this.urbs = urbs;
+        this.bulkMode = bulk;
         gen = SESSION_GEN.incrementAndGet();
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
@@ -434,7 +436,9 @@ public final class UvcSession {
                 Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
                         + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
                         + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
-                        + " resync=" + at(st, 6) + " hdr=" + at(st, 7));
+                        + " resync=" + at(st, 6) + " hdr=" + at(st, 7)
+                        + (bulkMode ? (" stride=" + at(st, 9) + " off=" + at(st, 10)
+                        + " score=" + at(st, 11) + " cand=" + Integer.toHexString(at(st, 12))) : ""));
             }
             if (n <= 0) {
                 SystemClock.sleep(2);
