@@ -25,6 +25,8 @@ public final class Diag {
     public static volatile boolean flipH;
     public static volatile boolean flipV;
     public static volatile long frameCount;
+    /** 上报尺寸与数据长度对不上的丢帧数 */
+    public static volatile long sizeBad;
 
     private Diag() {
     }
@@ -41,7 +43,8 @@ public final class Diag {
         return "源 " + frameW + "x" + frameH + "  视图 " + viewW + "x" + viewH
                 + "\n旋转 " + rotation + "°  左右镜像 " + (flipH ? "开" : "关")
                 + "  上下镜像 " + (flipV ? "开" : "关")
-                + "\n比例 " + aspect + "  已绘帧 " + frameCount;
+                + "\n比例 " + aspect + "  已绘帧 " + frameCount
+                + (sizeBad > 0 ? "  尺寸不符丢帧 " + sizeBad : "");
     }
 
     public static void log(Context ctx, String message) {

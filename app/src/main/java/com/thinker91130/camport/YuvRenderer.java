@@ -46,6 +46,10 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
     private final ByteBuffer[] uvPlanes = new ByteBuffer[3];
     private int writeSlot;
     private int readSlot;
+    /** 最近一次真正画出来的槽位：没有新帧时也拿它重画，旋转不会闪黑 */
+    private int lastSlot = -1;
+    private int lastW;
+    private int lastH;
     private byte[] yArray;
     private byte[] uvArray;
     private boolean dirty;
@@ -66,6 +70,8 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
     private int uUV;
     private int texY;
     private int texUV;
+    private int texW;
+    private int texH;
     private FloatBuffer quad;
 
     private int viewWidth = 1;
@@ -91,6 +97,11 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         int ySize = w * h;
         // 4:2:2：每两个像素共用一组 U/V，纵向不压缩，所以 UV 平面是 (w/2) × h，共 ySize 字节
         int uvSize = ySize;
+        if (length < ySize * 2) {
+            /* 上报尺寸和实际数据对不上，整帧丢弃，绝不写出界 */
+            Diag.sizeBad++;
+            return;
+        }
         synchronized (lock) {
             if (yPlanes[0] == null || width != w || height != h) {
                 width = w;
@@ -106,11 +117,12 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
             ByteBuffer uvPlane = uvPlanes[writeSlot];
             yPlane.clear();
             uvPlane.clear();
-            int pairs = ySize / 2;
+            int pairs = Math.min(ySize / 2, length / 4);
             int p = 0;
             int yp = 0;
             int up = 0;
-            for (int i = 0; i < pairs && p + 3 < length; i++, p += 4) {
+            for (int i = 0; i < pairs && p + 3 < length
+                    && yp + 1 < yArray.length && up + 1 < uvArray.length; i++, p += 4) {
                 yArray[yp++] = src[p];
                 uvArray[up++] = src[p + 1];
                 yArray[yp++] = src[p + 2];
@@ -175,20 +187,28 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
     @Override
     public void onDrawFrame(javax.microedition.khronos.opengles.GL10 gl) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-        ByteBuffer y = null;
-        ByteBuffer uv = null;
-        int w = 0;
-        int h = 0;
+        ByteBuffer y;
+        ByteBuffer uv;
+        int w;
+        int h;
+        boolean fresh = false;
         synchronized (lock) {
             if (dirty && yPlanes[0] != null) {
-                y = yPlanes[readSlot];
-                uv = uvPlanes[readSlot];
-                w = width;
-                h = height;
+                lastSlot = readSlot;
+                lastW = width;
+                lastH = height;
                 dirty = false;
+                fresh = true;
             }
+            if (lastSlot < 0) {
+                return;
+            }
+            y = yPlanes[lastSlot];
+            uv = uvPlanes[lastSlot];
+            w = lastW;
+            h = lastH;
         }
-        if (y == null) {
+        if (y == null || uv == null || w <= 0 || h <= 0) {
             return;
         }
 
@@ -199,17 +219,22 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         Diag.rotation = rotation;
         Diag.flipH = mirrorH;
         Diag.flipV = mirrorV;
-        Diag.frameCount++;
+        if (fresh) {
+            Diag.frameCount++;
+        }
 
-        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        if (fresh || texW != w || texH != h) {
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
+                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, y);
 
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
-                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, y);
-
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texUV);
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA, w / 2, h, 0,
-                GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, uv);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texUV);
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA, w / 2, h, 0,
+                    GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, uv);
+            texW = w;
+            texH = h;
+        }
 
         GLES20.glUseProgram(program);
 
