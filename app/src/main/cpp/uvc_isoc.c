@@ -50,6 +50,9 @@ typedef struct {
     int pktErr;
     int strictEof;
     int resync;
+    int bulkHdr;      /* 实测到的 payload 头长度，0 = 还没锁定 */
+    int loose;        /* 锁不住对齐点时被迫宽松推进的次数 */
+    int subErr;       /* 首次提交 URB 失败的 errno */
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -167,62 +170,103 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
 }
 
 /* 批量：一个传输里可能塞多个 payload，也可能把一个 payload 截断到两个传输。
-   这颗采集卡实测 wire 上每个 payload = 2 字节头 + dwMaxPayloadTransferSize 字节数据，
-   但传输边界不一定落在 payload 边界上，所以按「固定 payload 长度」推进，
-   并在每次推进前验证下一个位置确实是合法头；不合法就重找对齐点，绝不拿错位数据出图。 */
+   头和数据的长度都不能靠猜：先用「同长度头 + 固定步长 3 连」把对齐点锁住，
+   锁定后按实测的头长推进；锁不住时记 loose 并宽松推进，保证有画面可用于诊断。 */
+static int bulk_lock_at(uvc_t *c, int off) {
+    /* 返回该位置是否为一个可信的 payload 头：连续 3 个头都在同一 stride 上 */
+    int hl = c->stage[off];
+    if (hl < 2 || hl > 12) {
+        return 0;
+    }
+    int stride = hl + c->bulkPayload;
+    long p1 = (long) off + stride;
+    if (p1 + 1 >= c->stageLen) {
+        return -1;                    /* 数据还不够判断，等下一批 */
+    }
+    if (c->stage[p1] != hl) {
+        return 0;
+    }
+    long p2 = p1 + stride;
+    if (p2 + 1 < c->stageLen && c->stage[p2] != hl) {
+        return 0;
+    }
+    return 1;
+}
+
 static void drain_bulk(uvc_t *c) {
     int off = 0;
-    int stride = c->bulkPayload + 2;
     while (c->stageLen - off >= 2) {
         unsigned char *p = c->stage + off;
-        if (p[0] != 2) {
-            /* 错位：向后找满足「三连 stride」的可信头，避免把图像数据里的 0x02 当真 */
-            int found = -1;
-            for (int k = 1; k <= stride && off + k + 2 < c->stageLen; k++) {
-                if (c->stage[off + k] != 2) {
-                    continue;
+
+        if (c->bulkHdr == 0) {
+            /* 还没锁定头长：在当前位置附近找一个 3 连可信头 */
+            int locked = 0;
+            for (int k = 0; k <= 4096 && off + k + 1 < c->stageLen; k++) {
+                int r = bulk_lock_at(c, off + k);
+                if (r < 0) {
+                    break;            /* 等更多数据 */
                 }
-                long p1 = (long) off + k + stride;
-                long p2 = p1 + stride;
-                if (p1 + 1 >= c->stageLen) {
-                    break;               /* 数据不够，等下一批 */
-                }
-                if (c->stage[p1] != 2) {
-                    continue;
-                }
-                if (p2 + 1 < c->stageLen && c->stage[p2] != 2) {
-                    continue;
-                }
-                found = k;
-                break;
-            }
-            if (found < 0) {
-                if (c->stageLen - off > stride * 3) {
-                    /* 攒够了还找不到头：整段作废，下一帧重新对齐 */
-                    c->resync++;
-                    c->drops++;
+                if (r == 1) {
+                    off += k;
+                    c->bulkHdr = c->stage[off];
                     c->pendingLen = 0;
-                    off = c->stageLen;
+                    c->hasFid = 0;
+                    locked = 1;
+                    break;
+                }
+            }
+            if (!locked) {
+                if (c->stageLen - off > (c->bulkPayload + 12) * 4) {
+                    break;            /* 攒够还没锁上，等下批再试 */
                 }
                 break;
             }
-            c->resync++;
-            c->pendingLen = 0;
-            off += found;
             continue;
+        }
+
+        int hl = p[0];
+        if (hl != c->bulkHdr) {
+            /* 头长对不上：可能是被截断的残 payload 或错位，向后重找对齐点 */
+            int relocked = 0;
+            for (int k = 1; k <= 4096 && off + k + 1 < c->stageLen; k++) {
+                int r = bulk_lock_at(c, off + k);
+                if (r < 0) {
+                    break;
+                }
+                if (r == 1) {
+                    c->resync++;
+                    c->pendingLen = 0;
+                    c->hasFid = 0;
+                    off += k;
+                    relocked = 1;
+                    break;
+                }
+            }
+            if (relocked) {
+                continue;
+            }
+            if (c->stageLen - off < (c->bulkPayload + 12) * 4) {
+                break;                /* 等更多数据再判断 */
+            }
+            /* 长时间锁不住：宽松推进，保证还能出画面 */
+            c->loose++;
+            hl = (c->bulkHdr >= 2 && c->bulkHdr <= 12) ? c->bulkHdr : 2;
         }
 
         int fid = 0;
         int eof = 0;
-        int hl = parse_header(p, c->stageLen - off, &fid, &eof);
-        int avail = c->stageLen - off - hl;
+        int hlen = parse_header(p, c->stageLen - off, &fid, &eof);
+        if (hl != c->bulkHdr) {
+            hlen = hl;
+        }
+        int avail = c->stageLen - off - hlen;
         int remaining = c->frameCap - c->pendingLen;
         int per = remaining < c->bulkPayload ? remaining : c->bulkPayload;
         if (avail < per) {
-            break;                      /* 这个 payload 还没收全 */
+            break;                    /* 这个 payload 还没收全 */
         }
-        accept_payload(c, p + hl, per, fid, eof);
-        off += hl + per;
+        accept_payload(c, p + hlen, per, fid, eof);
+        off += hlen + per;
     }
     if (off > 0) {
         c->stageLen -= off;
@@ -386,8 +430,12 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         c->urbs[i] = u;
         c->buffers[i] = buf;
         if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
+            if (c->subErr == 0) {
+                c->subErr = errno;
+            }
             set_error("submit urb");
-            LOGE("submit urb %d (packets=%d) failed: %s", i, packets, strerror(errno));
+            LOGE("submit urb %d/%d (packets=%d, len=%d) failed: %s", i, numUrbs, packets,
+                 bufSize, strerror(errno));
             break;
         }
         submitted++;
@@ -459,20 +507,27 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     /* 带宽/内存不足时逐级退让：包数、URB 数逐级减半再试 */
     int attempts = 0;
     int submitted = 0;
-    int packetsTry[4] = {packets, packets / 2, 2, 1};
-    int urbsTry[4] = {numUrbs, numUrbs / 2, 4, 2};
-    for (int i = 0; i < 4 && submitted <= 0; i++) {
+    int best = 0;
+    int packetsTry[5] = {packets, packets / 2, packets / 2, packets / 4, 2};
+    int urbsTry[5] = {numUrbs, numUrbs, numUrbs / 2, 4, 2};
+    for (int i = 0; i < 5; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
         int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
         attempts++;
         submitted = alloc_and_submit(c, p, n);
-        if (submitted <= 0) {
-            free_urbs(c);
-            free(c->urbs);
-            free(c->buffers);
-            c->urbs = NULL;
-            c->buffers = NULL;
+        if (submitted == n) {
+            break;                    /* 整批提交成功 */
         }
+        if (submitted > best) {
+            best = submitted;
+        }
+        /* 不完整的提交没意义（等时带宽不够等于没画面），整批退掉重试 */
+        free_urbs(c);
+        free(c->urbs);
+        free(c->buffers);
+        c->urbs = NULL;
+        c->buffers = NULL;
+        submitted = 0;
     }
     if (submitted <= 0) {
         if (g_lastError[0] == '\0') {
@@ -490,8 +545,9 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     }
     c->threadStarted = 1;
     g_ctx = c;
-    LOGI("started ep=0x%02x packet=%d urbs=%d packets=%d bulk=%d attempts=%d",
-         ep, maxPacket, submitted, c->packets, c->bulk, attempts);
+    LOGI("started ep=0x%02x packet=%d urbs=%d packets=%d bulk=%d attempts=%d subErr=%d",
+         ep, maxPacket, submitted, c->packets, c->bulk, attempts, c->subErr);
+    (void) best;
     return submitted;
 }
 
@@ -517,7 +573,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[7] = {0, 0, 0, 0, 0, 0, 0};
+    jint values[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -526,9 +582,12 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[4] = g_ctx->xferCount > 0 ? (int) (g_ctx->xferSum / g_ctx->xferCount) : 0;
         values[5] = g_ctx->xferMax;
         values[6] = g_ctx->resync;
+        values[7] = g_ctx->bulkHdr;
+        values[8] = g_ctx->loose;
+        values[9] = g_ctx->subErr;
     }
-    jintArray arr = (*env)->NewIntArray(env, 7);
-    (*env)->SetIntArrayRegion(env, arr, 0, 7, values);
+    jintArray arr = (*env)->NewIntArray(env, 10);
+    (*env)->SetIntArrayRegion(env, arr, 0, 10, values);
     return arr;
 }
 

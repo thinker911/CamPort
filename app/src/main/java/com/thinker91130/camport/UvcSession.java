@@ -404,6 +404,20 @@ public final class UvcSession {
                 | ((buf[offset + 2] & 0xFF) << 16) | ((buf[offset + 3] & 0xFF) << 24);
     }
 
+    private static String statExtra(int[] st) {
+        if (st == null || st.length < 10) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(" resync=").append(st[6]);
+        sb.append(" hdr=").append(st[7]);
+        sb.append(" loose=").append(st[8]);
+        if (st[9] != 0) {
+            sb.append(" subErr=").append(st[9]);
+        }
+        return sb.toString();
+    }
+
     private void loop(int frameSize) {
         byte[] buffer = new byte[frameSize];
         int frames = 0;
@@ -432,7 +446,7 @@ public final class UvcSession {
                         + " drops=" + (st == null ? -1 : st[2])
                         + " pktErr=" + (st == null ? -1 : st[3])
                         + " xfer=" + (st == null ? -1 : st[4]) + "/" + (st == null ? -1 : st[5])
-                        + (st != null && st.length > 6 ? " resync=" + st[6] : ""));
+                        + statExtra(st));
             }
             if (now - windowStart >= 500) {
                 float fps = windowFrames * 1000f / (now - windowStart);
