@@ -97,7 +97,13 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
         int ySize = w * h;
         // 4:2:2：每两个像素共用一组 U/V，纵向不压缩，所以 UV 平面是 (w/2) × h，共 ySize 字节
         int uvSize = ySize;
-        if (length < ySize * 2) {
+        /* native 回调长度理论上等于 src.length；双会话/异常尺寸下若不一致，以数组真实长度为准，
+           杜绝按更大的 length 读到数组外（历史越界崩溃 index==length）。 */
+        int safeLen = src.length;
+        if (length >= 0 && length < safeLen) {
+            safeLen = length;
+        }
+        if (safeLen < ySize * 2) {
             /* 上报尺寸和实际数据对不上，整帧丢弃，绝不写出界 */
             Diag.sizeBad++;
             return;
@@ -117,11 +123,11 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
             ByteBuffer uvPlane = uvPlanes[writeSlot];
             yPlane.clear();
             uvPlane.clear();
-            int pairs = Math.min(ySize / 2, length / 4);
+            int pairs = Math.min(ySize / 2, safeLen / 4);
             int p = 0;
             int yp = 0;
             int up = 0;
-            for (int i = 0; i < pairs && p + 3 < length
+            for (int i = 0; i < pairs && p + 3 < safeLen
                     && yp + 1 < yArray.length && up + 1 < uvArray.length; i++, p += 4) {
                 yArray[yp++] = src[p];
                 uvArray[up++] = src[p + 1];

@@ -54,6 +54,13 @@ public class MainActivity extends Activity {
     private long lastStartAt;
     private DeviceScanner.Dev currentDev;
 
+    /** Activity 是否在前台：后台（如设置页）只刷新设备列表，不抢 USB claim，回 onResume 再开流 */
+    private boolean foreground;
+    /** USB 插拔/权限广播合并防抖，避免 DETACH+ATTACH 抖动在十几毫秒内触发两轮 stop/start */
+    private final Runnable refreshSettled = this::refresh;
+    /** 开流失败的退避重试；任何主动 stop/切换/拔线都必须撤销，避免对已消失的接口重试 */
+    private Runnable pendingStartRetry;
+
     /** 进程启动时刻：冷启动后系统授权要一两秒才写回，这段时间要持续复查 */
     private long bootAt;
     private int startAttempts;
@@ -117,7 +124,7 @@ public class MainActivity extends Activity {
                     statLine2.setText("未获得授权 · 插线后请在系统弹窗点确定");
                 }
             }
-            refresh();
+            scheduleRefresh();
             if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 /* 系统授权是异步写回的，稍后再复查两次 */
                 ui.postDelayed(MainActivity.this::refresh, 400);
@@ -188,6 +195,13 @@ public class MainActivity extends Activity {
         pumpThread.setPriority(Thread.NORM_PRIORITY - 1);
         pumpThread.start();
 
+        /* 0.3.34 前 YuvRenderer 的越界崩溃是历史栈，边界保护已上线；清一次旧记录，避免报告一直误导。
+           之后若再崩溃，CrashLog 会重新写入并出现在下一份报告里。 */
+        if (!Prefs.getBool(this, "old_crash_cleared_0334", false)) {
+            CrashLog.clear(this);
+            Prefs.setBool(this, "old_crash_cleared_0334", true);
+        }
+
         refresh();
     }
 
@@ -205,6 +219,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        foreground = true;
+        if (surface != null) {
+            surface.onResume();
+        }
         applyViewPrefs();
         if (session != null && !streamSignature().equals(runningSignature)) {
             /* 设置页改过格式/帧率，回来重新开流 */
@@ -220,6 +238,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        foreground = false;
+        if (surface != null) {
+            surface.onPause();
+        }
         /* 只在真正销毁时断流：切到设置页或别的 App 再回来要保持画面 */
         if (isFinishing()) {
             stopSession();
@@ -432,6 +454,12 @@ public class MainActivity extends Activity {
 
     // ---------------- 采集会话 ----------------
 
+    /** USB 广播可能在拔插瞬间连发 DETACH/ATTACH/权限多条，合并到抖动结束后只对齐一次 */
+    private void scheduleRefresh() {
+        ui.removeCallbacks(refreshSettled);
+        ui.postDelayed(refreshSettled, 300);
+    }
+
     private void refresh() {
         DeviceScanner.Dev dev = DeviceScanner.primary(this);
         currentDev = dev;
@@ -441,16 +469,18 @@ public class MainActivity extends Activity {
         emptyState.setVisibility(has ? View.GONE : View.VISIBLE);
         capsuleBar.setAlpha(1f);
 
-        if (!has) {
-            stopSession();
-            statLine1.setText("未连接");
-            statLine2.setText("");
-        } else if (session != null && !dev.device.getDeviceName().equals(sessionDevice)) {
-            // 换成另一台设备了，先停旧的再开新的
-            stopSession();
-            startIfReady(dev);
-        } else if (session == null) {
-            startIfReady(dev);
+        if (foreground) {
+            if (!has) {
+                stopSession();
+                statLine1.setText("未连接");
+                statLine2.setText("");
+            } else if (session != null && !dev.device.getDeviceName().equals(sessionDevice)) {
+                // 换成另一台设备了，先停旧的（同步释放接口）再开新的
+                stopSession();
+                startIfReady(dev);
+            } else if (session == null) {
+                startIfReady(dev);
+            }
         }
         applyOrientation(dev);
         updateRotateAvailability(dev);
@@ -574,7 +604,15 @@ public class MainActivity extends Activity {
                 /* 上一进程可能还没把接口放干净，退避后再试一次 */
                 statLine1.setText("正在重连…");
                 statLine2.setText(reason == null ? "" : reason);
-                ui.postDelayed(this::refresh, 600L * startAttempts);
+                final long delay = 600L * startAttempts;
+                pendingStartRetry = () -> {
+                    pendingStartRetry = null;
+                    /* 退避期间若已拔线、切到后台或已有会话，就不要再抢接口 */
+                    if (foreground && session == null) {
+                        refresh();
+                    }
+                };
+                ui.postDelayed(pendingStartRetry, delay);
                 return;
             }
             statLine1.setText("开流失败");
@@ -589,6 +627,10 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void stopSession() {
+        if (pendingStartRetry != null) {
+            ui.removeCallbacks(pendingStartRetry);
+            pendingStartRetry = null;
+        }
         if (recorder != null || recHolder != null) {
             Recorder rec = recorder != null ? recorder : recHolder;
             recorder = null;

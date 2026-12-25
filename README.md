@@ -49,6 +49,7 @@
 | v0.3.31 | 采集卡（HDMI）：步长/头识别已通（score=8、resync=0）但 frames=0，因切帧只挂 EOF；YUY2 定长帧改为攒满 frameCap 即发布、余尾留下（EOF 精切保留）；hdr 改为真实命中计数，新增 infoOr 诊断。内窥镜逐字未动 |
 | v0.3.32 | 采集卡（HDMI）预览垂直校正：真机确认 0.3.31 定长切帧已出整帧（60fps/0 丢帧），画面仅上下颠倒；bulk 通路叠加固定 V 翻转并与用户上下镜像异或，内窥镜 isoc 镜像/取流/native 逐字未动 |
 | v0.3.33 | 采集卡（HDMI）修复持续定向滚动：根因是帧尾短包仍按固定 stride 跨、把下一帧 UVC 头当像素，每帧累积字节错位；改为按 frameCap 精确截断尾包（净 stride-hl，尾包只取补足字节），头校验改为 PTS/SCR 长度自洽+EOH 位宽约束，EOF 位修正为 D1 并仅计数，新增 fidT/eofD1/loose 诊断。内窥镜 isoc 逐字未动 |
+| v0.3.34 | 修复设备切换/设置页插入后无画面：MainActivity 改 singleTask，避免 USB ATTACH 在设置页之上再建一个 Activity 导致同设备 10ms 内双开抢接口；USB 广播 300ms 防抖合并，失败退避重试可被 stop/拔线取消，后台（设置页）不自动 claim、回前台再对齐；转发 GLSurfaceView 生命周期；pushFrame 以数组真实长度兜底并清除历史崩溃栈。native/isoc/bulk 解析未改，so 同 0.3.33 |
 | v0.3.15 | 控制条改 B1：与胶囊组等宽、指针线、5° 刻度、拖动即转画面；第二枚改录像（真录像）并支持拍照落盘；帧率信息开关移入设置页；冷启动/重进自动恢复画面 |
 
 ## 构建
