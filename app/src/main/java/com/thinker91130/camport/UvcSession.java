@@ -443,7 +443,11 @@ public final class UvcSession {
                         : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " eof=" + at(st, 15)
                         + " fidTog=" + at(st, 16) + " short=" + at(st, 17)
                         + " shortAvg=" + at(st, 18) + " pktErrX=" + at(st, 19)
-                        + " pktErrO=" + at(st, 20))));
+                        + " pktErrO=" + at(st, 20)
+                        + " queue=" + at(st, 22) + "x" + at(st, 23) + "p"
+                        + " submitErr=" + at(st, 24) + " reapErr=" + at(st, 25)
+                        + " stErr=" + at(st, 26) + " reErr=" + at(st, 27)
+                        + " lost=" + at(st, 28) + " lastSt=" + at(st, 29))));
             }
             if (n <= 0) {
                 SystemClock.sleep(2);

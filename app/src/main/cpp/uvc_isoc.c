@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/usbdevice_fs.h>
 
@@ -78,6 +79,19 @@ typedef struct {
     long long shortSum; /* 这些帧一共缺了多少字节 */
     int pktErrExdev;
     int pktErrOther;
+    /* 等时提交/回收体检：实际队列深度、每 URB 包数、各类失败与丢失的 URB 数 */
+    int urbsReal;
+    int packetsReal;
+    int submitErrno;
+    int errReap;
+    int errStatus;
+    int errResubmit;
+    int urbsLost;
+    int lastStatus;
+    /* 重投失败的 URB 不丢，先存起来，每 200ms 再试着投回去（丢了队列深度就再也补不回来） */
+    struct usbdevfs_urb *parkedUrbs[64];
+    int parkedCount;
+    long long parkedRetryAt;
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -525,10 +539,26 @@ static void *uvc_thread(void *arg) {
         int r = ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u);
         if (r < 0) {
             if (errno == EAGAIN) {
+                if (c->parkedCount > 0) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    long long now = (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+                    if (now >= c->parkedRetryAt) {
+                        c->parkedRetryAt = now + 200;
+                        for (int k = 0; k < c->parkedCount; ) {
+                            if (ioctl(c->fd, USBDEVFS_SUBMITURB, c->parkedUrbs[k]) == 0) {
+                                c->parkedUrbs[k] = c->parkedUrbs[--c->parkedCount];
+                            } else {
+                                k++;
+                            }
+                        }
+                    }
+                }
                 usleep(1000);
                 continue;
             }
             c->errors++;
+            c->errReap++;
             usleep(2000);
             continue;
         }
@@ -537,6 +567,8 @@ static void *uvc_thread(void *arg) {
         }
         if (u->status != 0) {
             c->errors++;
+            c->errStatus++;
+            c->lastStatus = u->status;      /* -EXDEV / -EPROTO / -ENOENT / -ESHUTDOWN */
         } else if (u->type == USBDEVFS_URB_TYPE_ISO) {
             for (int i = 0; i < u->number_of_packets; i++) {
                 if (u->iso_frame_desc[i].status != 0) {
@@ -571,9 +603,24 @@ static void *uvc_thread(void *arg) {
             feed_bulk_transfer(c, u->buffer, actual);
         }
         reset_urb(c, u);
-        if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
+        /* 重投失败不能就这么把 URB 丢掉：丢了队列深度只会越来越浅，最后收不到数据。
+           先重试几次；确实投不回去才计丢失，并记下 errno 供诊断。 */
+        int back = 0;
+        for (int t = 0; t < 3; t++) {
+            if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) == 0) {
+                back = 1;
+                break;
+            }
+            usleep(1000);
+        }
+        if (!back) {
             c->errors++;
-            usleep(2000);
+            c->errResubmit++;
+            if (c->parkedCount < 64) {
+                c->parkedUrbs[c->parkedCount++] = u;
+            } else {
+                c->urbsLost++;          /* 暂存也满了，这只 URB 只能放弃 */
+            }
         }
     }
     return NULL;
@@ -648,11 +695,21 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         c->urbs[i] = u;
         c->buffers[i] = buf;
         if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) != 0) {
+            if (c->submitErrno == 0) {
+                c->submitErrno = errno;
+            }
             set_error("submit urb");
             LOGE("submit urb %d (packets=%d) failed: %s", i, packets, strerror(errno));
             break;
         }
         submitted++;
+    }
+    c->urbsReal = submitted;
+    c->packetsReal = packets;
+    if (!c->bulk) {
+        LOGI("submit try packets=%d urbs=%d ok=%d errno=%d(%s)",
+             packets, numUrbs, submitted, c->submitErrno,
+             c->submitErrno ? strerror(c->submitErrno) : "-");
     }
     return submitted;
 }
@@ -734,15 +791,17 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         }
     }
 
-    /* 带宽/内存不足时逐级退让：包数、URB 数逐级减半再试 */
+    /* 带宽/内存不足时逐级退让：优先砍每 URB 包数，URB 数（队列深度）尽量保住——
+       连续性靠的是有足够多 URB 在飞，1 个 URB 装 16 包远不如 16 个 URB 各装 1 包 */
     int attempts = 0;
     int submitted = 0;
     int packetsTry[4] = {packets, packets / 2, 2, 1};
-    int urbsTry[4] = {numUrbs, numUrbs / 2, 4, 2};
+    int urbsTry[4] = {numUrbs, numUrbs, numUrbs, numUrbs / 2};
     for (int i = 0; i < 4 && submitted <= 0; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
         int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
         attempts++;
+        LOGI("start attempt %d packets=%d urbs=%d", i + 1, p, n);
         submitted = alloc_and_submit(c, p, n);
         if (submitted <= 0) {
             free_urbs(c);
@@ -795,7 +854,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[22] = {0};
+    jint values[30] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -832,9 +891,18 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[19] = g_ctx->pktErrExdev;
         values[20] = g_ctx->pktErrOther;
         values[21] = g_ctx->eofTail;
+        /* 等时队列体检：实际提交的 URB 数 / 每 URB 包数 / 提交与回收各阶段失败数 */
+        values[22] = g_ctx->urbsReal;
+        values[23] = g_ctx->packetsReal;
+        values[24] = g_ctx->submitErrno;
+        values[25] = g_ctx->errReap;
+        values[26] = g_ctx->errStatus;
+        values[27] = g_ctx->errResubmit;
+        values[28] = g_ctx->parkedCount + g_ctx->urbsLost;   /* 当前没在飞的 URB 数 */
+        values[29] = g_ctx->lastStatus;
     }
-    jintArray arr = (*env)->NewIntArray(env, 22);
-    (*env)->SetIntArrayRegion(env, arr, 0, 22, values);
+    jintArray arr = (*env)->NewIntArray(env, 30);
+    (*env)->SetIntArrayRegion(env, arr, 0, 30, values);
     return arr;
 }
 
