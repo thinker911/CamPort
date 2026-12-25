@@ -34,4 +34,7 @@ public final class UvcIsoc {
 
     /** 最近一次 usbfs ioctl 的错误（含 errno），供排查 */
     public static native String lastError();
+
+    /** 采集卡首条大传输前 32 字节的十六进制，只返回一次（拿不到返回 null） */
+    public static native String hexDump();
 }

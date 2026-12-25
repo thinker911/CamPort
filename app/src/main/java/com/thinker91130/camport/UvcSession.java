@@ -473,6 +473,16 @@ public final class UvcSession {
                         + " lost=" + at(st, 28) + " lastSt=" + at(st, 29)
                         + " reErrno=" + at(st, 30) + " shrink=" + at(st, 31)
                         + " minP=" + at(st, 32))));
+                if (bulkMode) {
+                    String dump = null;
+                    try {
+                        dump = UvcIsoc.hexDump();
+                    } catch (Throwable ignored) {
+                    }
+                    if (dump != null && !dump.isEmpty()) {
+                        Diag.log(context, "bulk head " + dump.trim());
+                    }
+                }
             }
             if (n <= 0) {
                 SystemClock.sleep(2);

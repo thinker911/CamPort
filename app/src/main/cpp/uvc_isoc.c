@@ -69,6 +69,7 @@ typedef struct {
     int fbufCap;
     long long acc;        /* 从开流起累计收到的帧数据字节，用来算帧尾落在 payload 内的位置 */
     int eofTail;          /* 诊断：帧尾那条 payload 里属于下一帧的尾巴长度 */
+    int dumpDone;         /* 诊断：首条大传输的 hex 是否已抓 */
     int xferSeen;
     /* --- 等时体检计数（只用于弄清丢帧发生在哪一步，不参与逻辑） --- */
     int isoPkts;     /* 真正收到数据的 iso 包 */
@@ -101,6 +102,7 @@ typedef struct {
 
 static uvc_t *g_ctx = NULL;
 static char g_lastError[256];
+static char g_bulkDump[256];
 static void release_ctx(uvc_t *c);
 
 static void set_error(const char *where) {
@@ -224,13 +226,17 @@ static const int kStrideCand[5] = {15720, 15732, 15372, 15360, 15376};
 #define BULK_BUF_SIZE 131072
 #define BULK_STAGE_CAP (2 * 16384 + 512)
 
-/* payload 头判定：首字节是头长（2..12），第二字节是 info，UVC 规定只有低 2 位有效 */
+/* payload 头判定：首字节是头长（2..12）；第二字节 bmHeaderInfo 里
+   D7=FID、D6=EOF、D5=PTR 都是会置位的有效标志，D4..D0 才是保留位。
+   旧判据 (p[1] & 0xFC) == 0 把 FID 和 EOF 都当噪声拒掉了——
+   每帧最后一条 payload 必带 EOF，于是帧尾永远认不出来（frames 恒 0）。
+   现在只要求 PTR 与保留位为 0，FID/EOF 放行。 */
 static int is_payload_header(const unsigned char *p) {
     unsigned char b = p[0];
     if (b < 2 || b > 12) {
         return 0;
     }
-    return (p[1] & 0xFC) == 0;
+    return (p[1] & 0x3F) == 0;
 }
 
 /* 从 base[from] 起找「下一条 payload 的起点」：该位置像头，且隔一个标准步长的位置也像头。
@@ -423,6 +429,17 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
     }
     c->xferSeen++;
 
+    if (!c->dumpDone && n >= 32) {
+        /* 万一颗卡发的根本不是标准 UVC 头，这份 hex 能一次定论 */
+        c->dumpDone = 1;
+        int m = n < 32 ? n : 32;
+        int w = 0;
+        for (int i = 0; i < m && w < (int) sizeof(g_bulkDump) - 4; i++) {
+            w += snprintf(g_bulkDump + w, sizeof(g_bulkDump) - w, "%02X ", p[i]);
+        }
+        LOGI("bulk first %d bytes: %s", m, g_bulkDump);
+    }
+
     if (!c->scanDone) {
         int big = n >= c->stride * 6;
         if (!big) {
@@ -486,7 +503,7 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
                 continue;
             }
             int hl = base[0];
-            int eof = (base[1] & 0x02) != 0;
+            int eof = (base[1] & 0x40) != 0;   /* bmHeaderInfo.D6 */
             int end = c->stride;
             int trimmed = 0;
             if (eof) {
@@ -997,6 +1014,17 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     jintArray arr = (*env)->NewIntArray(env, 33);
     (*env)->SetIntArrayRegion(env, arr, 0, 33, values);
     return arr;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_thinker91130_camport_UvcIsoc_hexDump(JNIEnv *env, jclass clz) {
+    (void) clz;
+    if (g_bulkDump[0] == 0) {
+        return NULL;
+    }
+    jstring out = (*env)->NewStringUTF(env, g_bulkDump);
+    g_bulkDump[0] = 0;          /* 只交出去一次 */
+    return out;
 }
 
 JNIEXPORT jstring JNICALL
