@@ -196,6 +196,14 @@ public final class UvcSession {
         int probePayload = bulk ? Math.max(maxPayload, 16384) : maxPayload;
         Diag.log(context, "endpoint raw=" + rawPacket + " base=" + basePacket
                 + " mult=" + mult + " payload=" + maxPayload);
+        /* 上一次会话可能把设备停在 alt=1 上（进程被杀、拔线重连都收不到 stop），
+           那样再来一次 setInterface(alt=1) 等于什么都没做，设备不会重新起流。
+           先无条件退回 alt=0，让设备回到未配置状态，再走 probe/commit → alt=1。 */
+        if (altZeroInterface != null && connection.setInterface(altZeroInterface)) {
+            Diag.log(context, "reset alt=0 ok");
+        } else {
+            Diag.log(context, "reset alt=0 skipped");
+        }
         boolean negotiated = negotiate(connection, streamIf.getId(), format.index, frame.index,
                 interval, frameSize, probePayload);
         state = negotiated ? "probe/commit 已提交" : "probe 被拒，仍尝试开流";
@@ -463,7 +471,8 @@ public final class UvcSession {
                         + " submitErr=" + at(st, 24) + " reapErr=" + at(st, 25)
                         + " stErr=" + at(st, 26) + " reErr=" + at(st, 27)
                         + " lost=" + at(st, 28) + " lastSt=" + at(st, 29)
-                        + " reErrno=" + at(st, 30))));
+                        + " reErrno=" + at(st, 30) + " shrink=" + at(st, 31)
+                        + " minP=" + at(st, 32))));
             }
             if (n <= 0) {
                 SystemClock.sleep(2);

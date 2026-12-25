@@ -89,8 +89,12 @@ typedef struct {
     int urbsLost;
     int lastStatus;
     int resubmitErrno;
+    int urbPkts[64];        /* 每只在飞 URB 实际用的包数（可能被重投降级过） */
+    int shrinkCount;        /* 触发降级的次数 */
+    int minPkts;            /* 队列里当前最小的包数 */
     /* 重投失败的 URB 不丢，先存起来，每 200ms 再试着投回去（丢了队列深度就再也补不回来） */
     struct usbdevfs_urb *parkedUrbs[64];
+    int parkedPkts[64];
     int parkedCount;
     long long parkedRetryAt;
 } uvc_t;
@@ -518,18 +522,47 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
     }
 }
 
-static void reset_urb(uvc_t *c, struct usbdevfs_urb *u) {
+static void reset_urb(uvc_t *c, struct usbdevfs_urb *u, int pkts) {
     u->status = 0;
     u->actual_length = 0;
     u->start_frame = 0;
     u->error_count = 0;
     if (u->type == USBDEVFS_URB_TYPE_ISO) {
-        u->number_of_packets = c->packets;
-        for (int i = 0; i < c->packets; i++) {
+        int p = pkts > 0 ? pkts : c->packets;
+        if (p > c->packets) {
+            p = c->packets;
+        }
+        u->flags = USBDEVFS_URB_ISO_ASAP;     /* 重投也必须走 ASAP，否则按过期的 start_frame 排期 */
+        u->number_of_packets = p;
+        for (int i = 0; i < p; i++) {
             u->iso_frame_desc[i].status = 0;
             u->iso_frame_desc[i].actual_length = 0;
             u->iso_frame_desc[i].length = (unsigned int) c->maxPacket;
         }
+    }
+}
+
+/* 在队列里找某只 URB 的下标（32 项线性扫，代价可忽略）；找不到返回 -1 */
+static int urb_index(uvc_t *c, struct usbdevfs_urb *u) {
+    for (int i = 0; i < c->numUrbs; i++) {
+        if (c->urbs[i] == u) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 把一只 URB 的包数改成 p（buffer 足够大，只需改 number_of_packets 与各包 length） */
+static void shrink_urb(uvc_t *c, struct usbdevfs_urb *u, int p) {
+    if (p < 1) {
+        p = 1;
+    }
+    u->flags = USBDEVFS_URB_ISO_ASAP;
+    u->number_of_packets = p;
+    for (int i = 0; i < p; i++) {
+        u->iso_frame_desc[i].status = 0;
+        u->iso_frame_desc[i].actual_length = 0;
+        u->iso_frame_desc[i].length = (unsigned int) c->maxPacket;
     }
 }
 
@@ -549,6 +582,7 @@ static void *uvc_thread(void *arg) {
                         for (int k = 0; k < c->parkedCount; ) {
                             if (ioctl(c->fd, USBDEVFS_SUBMITURB, c->parkedUrbs[k]) == 0) {
                                 c->parkedUrbs[k] = c->parkedUrbs[--c->parkedCount];
+                                c->parkedPkts[k] = c->parkedPkts[c->parkedCount];
                             } else {
                                 k++;
                             }
@@ -603,24 +637,44 @@ static void *uvc_thread(void *arg) {
             }
             feed_bulk_transfer(c, u->buffer, actual);
         }
-        reset_urb(c, u);
-        /* 重投失败不能就这么把 URB 丢掉：丢了队列深度只会越来越浅，最后收不到数据。
-           先重试几次；确实投不回去才计丢失，并记下 errno 供诊断。 */
+        int idx = urb_index(c, u);
+        int p = (idx >= 0 && c->urbPkts[idx] > 0) ? c->urbPkts[idx] : c->packets;
+        reset_urb(c, u, p);
+        /* 重投失败不能把 URB 丢掉，否则队列只会越来越浅（0.3.23 就是塌到 1 只）。
+           ENOMEM 的来源是 xHCI 要为一整批 iso 描述符扩环，同一时刻重排的太多就失败：
+           逐级把这只 URB 的包数减半再投，宁可个别 URB 变小，也不让队列闭死。 */
         int back = 0;
-        for (int t = 0; t < 3; t++) {
+        for (int t = 0; t < 6; t++) {
             if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) == 0) {
                 back = 1;
                 break;
             }
-            usleep(1000);
-        }
-        if (!back) {
-            c->errors++;
-            c->errResubmit++;
+            if (errno == ENOMEM && p > 1) {
+                p /= 2;
+                shrink_urb(c, u, p);
+                c->shrinkCount++;
+                if (c->resubmitErrno == 0) {
+                    c->resubmitErrno = ENOMEM;
+                }
+                continue;
+            }
             if (c->resubmitErrno == 0) {
                 c->resubmitErrno = errno;
             }
+            usleep(500);
+        }
+        if (back) {
+            if (idx >= 0) {
+                c->urbPkts[idx] = p;
+            }
+            if (p < c->minPkts) {
+                c->minPkts = p;
+            }
+        } else {
+            c->errors++;
+            c->errResubmit++;
             if (c->parkedCount < 64) {
+                c->parkedPkts[c->parkedCount] = p;
                 c->parkedUrbs[c->parkedCount++] = u;
             } else {
                 c->urbsLost++;          /* 暂存也满了，这只 URB 只能放弃 */
@@ -698,6 +752,7 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         }
         c->urbs[i] = u;
         c->buffers[i] = buf;
+        c->urbPkts[i] = packets;
         if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) != 0) {
             if (c->submitErrno == 0) {
                 c->submitErrno = errno;
@@ -708,6 +763,7 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         }
         submitted++;
     }
+    c->minPkts = packets;
     c->urbsReal = submitted;
     c->packetsReal = packets;
     if (!c->bulk) {
@@ -805,40 +861,31 @@ Java_com_thinker91130_camport_UvcIsoc_start0(JNIEnv *env, jclass clz,
     int submitted = 0;
     int packetsTry[5];
     int urbsTry[5];
+    /* 退让只做「减」：包数和 URB 数逐级减半，总 iso 描述符数随档位下降。
+       实测把包数往上抬（32×17）会让首次回收后的重投全部 ENOMEM（xHCI 扩环失败），
+       所以覆盖一帧只作为诊断信息打出来，不再拿它抬高包数。 */
+    int halfP = packets / 2 > 0 ? packets / 2 : 1;
+    int quarterP = packets / 4 > 0 ? packets / 4 : 1;
     if (c->bulk) {
-        packetsTry[0] = packets;      packetsTry[1] = packets / 2;
+        packetsTry[0] = packets;      packetsTry[1] = halfP;
         packetsTry[2] = 2;            packetsTry[3] = 1;
         packetsTry[4] = 1;
         urbsTry[0] = numUrbs;         urbsTry[1] = numUrbs;
         urbsTry[2] = numUrbs;         urbsTry[3] = numUrbs / 2;
         urbsTry[4] = numUrbs / 4;
     } else {
+        int u2 = numUrbs / 2 > 0 ? numUrbs / 2 : numUrbs;
+        int u4 = numUrbs / 4 > 0 ? numUrbs / 4 : 1;
+        packetsTry[0] = packets;      urbsTry[0] = numUrbs;
+        packetsTry[1] = halfP;        urbsTry[1] = numUrbs;
+        packetsTry[2] = packets;      urbsTry[2] = u2;
+        packetsTry[3] = halfP;        urbsTry[3] = u2;
+        packetsTry[4] = quarterP;     urbsTry[4] = u4;
         int micro = microFrames > 0 ? microFrames : 0;
-        urbsTry[0] = numUrbs;
-        urbsTry[1] = numUrbs;
-        urbsTry[2] = numUrbs / 2 > 0 ? numUrbs / 2 : numUrbs;
-        urbsTry[3] = numUrbs / 4 > 0 ? numUrbs / 4 : 1;
-        urbsTry[4] = numUrbs / 8 > 0 ? numUrbs / 8 : 1;
-        for (int i = 0; i < 5; i++) {
-            int n = urbsTry[i];
-            int floorP = n > 0 ? (micro + n - 1) / n : 1;   /* 覆盖一帧所需的最小包数 */
-            if (floorP < 1) {
-                floorP = 1;
-            }
-            if (floorP > 64) {
-                floorP = 64;
-            }
-            /* 0 档按覆盖一帧取值；1 档回落到调用方原始包数（内存紧时的次优解） */
-            packetsTry[i] = (i == 0) ? (packets > floorP ? packets : floorP) : floorP;
-            if (packetsTry[i] < 1) {
-                packetsTry[i] = 1;
-            }
-            if (packetsTry[i] > 64) {
-                packetsTry[i] = 64;
-            }
-        }
-        LOGI("isoc coverage microFrames=%d floors=%d/%d/%d/%d/%d",
-             micro, packetsTry[0], packetsTry[1], packetsTry[2], packetsTry[3], packetsTry[4]);
+        LOGI("isoc coverage microFrames=%d (info only) %dx%d -> %dx%d -> %dx%d -> %dx%d -> %dx%d",
+             micro,
+             urbsTry[0], packetsTry[0], urbsTry[1], packetsTry[1], urbsTry[2], packetsTry[2],
+             urbsTry[3], packetsTry[3], urbsTry[4], packetsTry[4]);
     }
     for (int i = 0; i < 5 && submitted <= 0; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
@@ -897,7 +944,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[31] = {0};
+    jint values[33] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -944,9 +991,11 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[28] = g_ctx->parkedCount + g_ctx->urbsLost;   /* 当前没在飞的 URB 数 */
         values[29] = g_ctx->lastStatus;
         values[30] = g_ctx->resubmitErrno;
+        values[31] = g_ctx->shrinkCount;
+        values[32] = g_ctx->minPkts;
     }
-    jintArray arr = (*env)->NewIntArray(env, 31);
-    (*env)->SetIntArrayRegion(env, arr, 0, 31, values);
+    jintArray arr = (*env)->NewIntArray(env, 33);
+    (*env)->SetIntArrayRegion(env, arr, 0, 33, values);
     return arr;
 }
 
