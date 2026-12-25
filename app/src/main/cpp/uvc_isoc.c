@@ -226,17 +226,17 @@ static const int kStrideCand[5] = {15720, 15732, 15372, 15360, 15376};
 #define BULK_BUF_SIZE 131072
 #define BULK_STAGE_CAP (2 * 16384 + 512)
 
-/* payload 头判定：首字节是头长（2..12）；第二字节 bmHeaderInfo 里
-   D7=FID、D6=EOF、D5=PTR 都是会置位的有效标志，D4..D0 才是保留位。
-   旧判据 (p[1] & 0xFC) == 0 把 FID 和 EOF 都当噪声拒掉了——
-   每帧最后一条 payload 必带 EOF，于是帧尾永远认不出来（frames 恒 0）。
-   现在只要求 PTR 与保留位为 0，FID/EOF 放行。 */
+/* payload 头判定。
+   实测这颗 MS2130 的 bulk 头是 12 字节：0C | 8C | PTS(4) | SCR(6)，后面直接是 YUY2。
+   bmHeaderInfo = 0x8C → D7=FID、D3/D2 也会置位，所以"低 5 位必须为 0"这类判据全都不成立。
+   UVC 只定义了 2 / 6 / 12 三种头长，这个约束最有区分力；再要求 PTR(D5)=0
+   （PTR 表示还有后续 payload，本设备不用）。误判留给调用方的 stride 二次校验去兜。 */
 static int is_payload_header(const unsigned char *p) {
     unsigned char b = p[0];
-    if (b < 2 || b > 12) {
+    if (b != 2 && b != 6 && b != 12) {
         return 0;
     }
-    return (p[1] & 0x3F) == 0;
+    return (p[1] & 0x20) == 0;
 }
 
 /* 从 base[from] 起找「下一条 payload 的起点」：该位置像头，且隔一个标准步长的位置也像头。
@@ -346,7 +346,7 @@ static int score_stride(const unsigned char *p, int n, int S, int *outOff, int *
     if (outMaxK != NULL) {
         *outMaxK = maxK;
     }
-    if (maxK < 4) {
+    if (maxK < 2) {
         return -1;
     }
     int cBest = -1;
@@ -383,6 +383,22 @@ static void bulk_scan(uvc_t *c, const unsigned char *p, int n) {
     int bestOff = 0;
     int bestScore = -1;
     int bestK = 0;
+
+    /* 设备在 probe/commit 里声明的最大 payload（实测 15,360，正好 4,147,200 / 270）
+       是比盲扫更可信的步长，而且 4,147,200 = 270 × 15,360 是整数关系。
+       先用它打分，能对上就直接采用，对不上也先用它，再让诊断里的 score 反映真实情况。 */
+    if (c->bulkPayload >= 1024) {
+        int uo = 0;
+        int uk = 0;
+        int us = score_stride(p, n, c->bulkPayload, &uo, &uk);
+        c->stride = c->bulkPayload;
+        c->bulkOff = uo >= 0 ? uo : 0;
+        c->strideScore = us > 0 ? us : 0;
+        c->scanDone = 1;
+        LOGI("bulk scan use payload=%d off=%d score=%d/%d",
+             c->stride, c->bulkOff, c->strideScore, uk);
+        return;
+    }
     for (int S = 15000; S <= 16384; S++) {
         int maxK = 0;
         for (int k = 1; k <= 8; k++) {
@@ -390,7 +406,7 @@ static void bulk_scan(uvc_t *c, const unsigned char *p, int n) {
                 maxK = k;
             }
         }
-        if (maxK < 5) {
+        if (maxK < 2) {
             continue;
         }
         int off = 0;
@@ -414,7 +430,7 @@ static void bulk_scan(uvc_t *c, const unsigned char *p, int n) {
         c->bulkOff = bestOff;
         c->strideScore = bestScore;
     } else {
-        c->stride = BULK_STRIDE_DEFAULT;
+        c->stride = c->bulkPayload >= 1024 ? c->bulkPayload : BULK_STRIDE_DEFAULT;
         c->bulkOff = 0;
         c->strideScore = bestScore > 0 ? bestScore : 0;
     }
@@ -448,7 +464,7 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
                 return;
             }
             c->scanDone = 1;
-            c->stride = BULK_STRIDE_DEFAULT;
+            c->stride = c->bulkPayload >= 1024 ? c->bulkPayload : BULK_STRIDE_DEFAULT;
             c->bulkOff = 0;
             c->strideScore = -1;
         } else if (c->scanPass == 0) {
