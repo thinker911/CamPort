@@ -52,7 +52,8 @@ typedef struct {
     int strictEof;
     int resync;      /* 传输首字节不是合法头、被当作上条数据续传的次数 */
     int loose;       /* 同上但累计总字节数用途的计数（保留给诊断） */
-    int bulkHdr;     /* 实测到的 payload 头长 */
+    int bulkHdr;     /* bulk payload 头命中数 */
+    int infoOr;      /* 见过的 bmHeaderInfo 按位或，用来确认帧尾标志位 */
     int xferCount;
     long long xferSum;
     int xferMax;
@@ -518,6 +519,8 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
                 }
                 continue;
             }
+            c->bulkHdr++;
+            c->infoOr |= base[1] & 0xFF;
             int hl = base[0];
             int eof = (base[1] & 0x40) != 0;   /* bmHeaderInfo.D6 */
             int end = c->stride;
@@ -543,6 +546,15 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
             c->acc += end - hl;
             if (eof) {
                 bulk_close_frame(c, end - hl, trimmed, &rTmp);
+            } else if (c->fbufLen >= c->frameCap) {
+                /* YUY2 是定长未压缩帧：不依赖 EOF 位，攒满一帧就发布，余尾留给下一帧。
+                   这是主路径；EOF 精切只在设备确实给了短帧尾时先执行并把 fbufLen 缩短。 */
+                bulk_publish(c, c->fbuf);
+                int keep = c->fbufLen - c->frameCap;
+                if (keep > 0) {
+                    memmove(c->fbuf, c->fbuf + c->frameCap, (size_t) keep);
+                }
+                c->fbufLen = keep;
             }
             off += end;
         }
@@ -977,7 +989,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[33] = {0};
+    jint values[34] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -1026,9 +1038,10 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[30] = g_ctx->resubmitErrno;
         values[31] = g_ctx->shrinkCount;
         values[32] = g_ctx->minPkts;
+        values[33] = g_ctx->infoOr;
     }
-    jintArray arr = (*env)->NewIntArray(env, 33);
-    (*env)->SetIntArrayRegion(env, arr, 0, 33, values);
+    jintArray arr = (*env)->NewIntArray(env, 34);
+    (*env)->SetIntArrayRegion(env, arr, 0, 34, values);
     return arr;
 }
 
