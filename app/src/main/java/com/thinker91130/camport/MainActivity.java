@@ -21,6 +21,10 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -227,6 +231,7 @@ public class MainActivity extends Activity {
             stopSession();
         }
         refresh();
+        applyImmersive();
     }
 
     private String streamSignature() {
@@ -236,6 +241,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        /* 离开监看页（设置/后台）时把系统栏还回去，避免别的页面沿用隐藏状态 */
+        setSystemBarsHidden(false);
         /* 只在真正销毁时断流：切到设置页或别的 App 再回来要保持画面 */
         if (isFinishing()) {
             stopSession();
@@ -246,6 +253,65 @@ public class MainActivity extends Activity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         layoutCapsules(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE);
+        applyImmersive();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        /* 边缘临时呼出的系统栏自动收回、授权弹窗关闭后，重新压回沉浸态 */
+        if (hasFocus) {
+            applyImmersive();
+        }
+    }
+
+    /** 横屏全屏监看（采集卡自动横屏或手动强制横屏）时隐藏通知/导航栏；竖屏恢复 */
+    private void applyImmersive() {
+        boolean landscape = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        if (Build.VERSION.SDK_INT >= 28) {
+            Window window = getWindow();
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = landscape
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            window.setAttributes(lp);
+        }
+        setSystemBarsHidden(landscape);
+    }
+
+    private void setSystemBarsHidden(boolean hidden) {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(!hidden);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller == null) {
+                return;
+            }
+            if (hidden) {
+                controller.hide(WindowInsets.Type.systemBars());
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            } else {
+                controller.show(WindowInsets.Type.systemBars());
+            }
+        } else {
+            View decor = window.getDecorView();
+            if (hidden) {
+                decor.setSystemUiVisibility(
+                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+            } else {
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+            }
+        }
     }
 
     @Override
