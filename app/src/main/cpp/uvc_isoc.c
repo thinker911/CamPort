@@ -229,15 +229,21 @@ static const int kStrideCand[5] = {15720, 15732, 15372, 15360, 15376};
 
 /* payload 头判定。
    实测这颗 MS2130 的 bulk 头是 12 字节：0C | 8C | PTS(4) | SCR(6)，后面直接是 YUY2。
-   bmHeaderInfo = 0x8C → D7=FID、D3/D2 也会置位，所以"低 5 位必须为 0"这类判据全都不成立。
-   UVC 只定义了 2 / 6 / 12 三种头长，这个约束最有区分力；再要求 PTR(D5)=0
-   （PTR 表示还有后续 payload，本设备不用）。误判留给调用方的 stride 二次校验去兜。 */
+   bmHeaderInfo = 0x8C → D7=EOH、D3=SCR、D2=PTS、D0=FID 都会置位，所以"低 5 位必须为 0"
+   这类判据全都不成立。这里用 UVC 规范的头长自洽做强校验：
+   bHeaderLength 必须等于 2 + 4(PTS,D2) + 6(SCR,D3)，即 2 / 6 / 12；
+   再排除 D5（Still Image 位，视频流通常为 0）。随机像素很难同时满足长度与位掩码。 */
 static int is_payload_header(const unsigned char *p) {
-    unsigned char b = p[0];
-    if (b != 2 && b != 6 && b != 12) {
+    int hl = p[0];
+    int info = p[1];
+    if (hl != 2 && hl != 6 && hl != 12) {
         return 0;
     }
-    return (p[1] & 0x20) == 0;
+    int expect = 2 + ((info & 0x04) ? 4 : 0) + ((info & 0x08) ? 6 : 0);
+    if (hl != expect) {
+        return 0;
+    }
+    return (info & 0x20) == 0;
 }
 
 /* 从 base[from] 起找「下一条 payload 的起点」：该位置像头，且隔一个标准步长的位置也像头。
@@ -295,8 +301,9 @@ static void bulk_publish(uvc_t *c, const unsigned char *src) {
     pthread_mutex_unlock(&c->lock);
 }
 
-/* 这条 payload 带 EOF：帧的最后一字节在它内部第 r 个数据字节处（开流即帧首，按累计量取模算）。
-   d 是这条 payload 的数据长度；返回 1 表示收了一帧。 */
+/* EOF 精切旧路径：当前采集卡不置 EOF(D1)，主路径改为按 frameCap 定长截断；
+   保留给 EOF 正常的其它 bulk 设备后续接入，暂不调用。 */
+__attribute__((unused))
 static int bulk_close_frame(uvc_t *c, int d, int trimmed, int *outR) {
     int r = -1;
     if (c->fbuf == NULL || d <= 0) {
@@ -501,7 +508,6 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
         n -= take;
 
         int off = 0;
-        int rTmp = -1;
         while (c->stageLen - off >= 2) {
             unsigned char *base = c->stage + off;
             int left = c->stageLen - off;
@@ -519,44 +525,82 @@ static void feed_bulk_transfer(uvc_t *c, const unsigned char *p, int n) {
                 }
                 continue;
             }
-            c->bulkHdr++;
-            c->infoOr |= base[1] & 0xFF;
+
             int hl = base[0];
-            int eof = (base[1] & 0x40) != 0;   /* bmHeaderInfo.D6 */
-            int end = c->stride;
-            int trimmed = 0;
+            int info = base[1] & 0xFF;
+            int fid = info & 0x01;              /* D0：同一帧内恒定，换帧翻转 */
+            int eof = (info & 0x02) != 0;      /* D1：规范 EOF；本采集卡不置位，仅计数 */
+            c->bulkHdr++;
+            c->infoOr |= info;
+            if (c->hasFid && c->lastFid != fid) {
+                c->fidTog++;
+            }
+            c->lastFid = fid;
+            c->hasFid = 1;
             if (eof) {
-                /* 帧尾那条按规范会比标准步长短：用它后面那条 payload 的起点定真实长度 */
-                int f = find_next_header(base, left, hl, c->stride);
-                if (f == -2) {
+                c->eofSeen++;
+            }
+
+            if (c->frameCap <= 0) {
+                /* 没有协商出定长帧时的兜底：仍按固定步长推进 */
+                int end = c->stride;
+                if (end <= hl) {
+                    end = hl + 1;
+                }
+                if (left < end) {
                     break;
                 }
-                if (f > hl && f < end) {
-                    end = f;
-                    trimmed = 1;
+                bulk_append(c, base + hl, end - hl);
+                c->acc += end - hl;
+                off += end;
+                continue;
+            }
+
+            /* 定长 YUY2 帧：帧内 payload 等距 stride，每包净 stride-hl 字节。
+               最后一个 payload 是短包，只补足 frameCap-fbufLen，处理完即到下一帧头；
+               不能再按 stride 整步跨过去，否则会把下一帧的 12 字节头当像素数据，
+               每帧在尾部累积固定错位，表现为画面持续水平/垂直滚动。 */
+            int avail = c->stride - hl;
+            if (avail <= 0) {
+                avail = 1;
+            }
+            if (c->fbufLen >= c->frameCap) {
+                bulk_publish(c, c->fbuf);
+                int keep0 = c->fbufLen - c->frameCap;
+                if (keep0 > 0) {
+                    memmove(c->fbuf, c->fbuf + c->frameCap, (size_t) keep0);
                 }
+                c->fbufLen = keep0;
+                c->acc = keep0;
             }
-            if (end <= hl) {
-                end = hl + 1;
+            int need = c->frameCap - c->fbufLen;
+            int d = avail;
+            int lastInFrame = 0;
+            if (need <= avail) {
+                d = need;
+                lastInFrame = 1;
             }
-            if (left < end) {
-                break;                         /* 等后面的传输补齐 */
+            if (d <= 0) {
+                d = avail;
+                lastInFrame = 0;
             }
-            bulk_append(c, base + hl, end - hl);
-            c->acc += end - hl;
-            if (eof) {
-                bulk_close_frame(c, end - hl, trimmed, &rTmp);
-            } else if (c->fbufLen >= c->frameCap) {
-                /* YUY2 是定长未压缩帧：不依赖 EOF 位，攒满一帧就发布，余尾留给下一帧。
-                   这是主路径；EOF 精切只在设备确实给了短帧尾时先执行并把 fbufLen 缩短。 */
+            int blockLen = hl + d;
+            if (left < blockLen) {
+                break;                         /* 等后续传输把这一包补齐 */
+            }
+            bulk_append(c, base + hl, d);
+            c->acc += d;
+            off += blockLen;
+            if (lastInFrame || c->fbufLen >= c->frameCap) {
                 bulk_publish(c, c->fbuf);
                 int keep = c->fbufLen - c->frameCap;
                 if (keep > 0) {
                     memmove(c->fbuf, c->fbuf + c->frameCap, (size_t) keep);
                 }
                 c->fbufLen = keep;
+                c->acc = keep;
+                c->eofTail = d;               /* 最近帧尾包的净数据长度（诊断） */
             }
-            off += end;
         }
         if (off > 0) {
             c->stageLen -= off;
