@@ -75,6 +75,7 @@ typedef struct {
     /* --- 等时体检计数（只用于弄清丢帧发生在哪一步，不参与逻辑） --- */
     int isoPkts;     /* 真正收到数据的 iso 包 */
     int isoZero;     /* 长度 0 的空微帧包 */
+    long long isoBytes;  /* 等时收到的 payload 总字节，区分「帧率不够」和「带宽不够」 */
     int eofSeen;     /* 带 EOF 位的 payload 数（≈ 帧边界数） */
     int fidTog;      /* 因 FID 变化丢弃残帧的次数 */
     int shortCnt;    /* 帧尾字节数不对被丢的帧数 */
@@ -153,25 +154,31 @@ static void push_bytes(uvc_t *c, const unsigned char *p, int n) {
 
 /* 一个 payload（已剥头）到达：负责 FID 换帧检测与 EOF 收尾 */
 static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid, int eof) {
-    if (!c->aligned) {
-        /* 起点未对齐：只等某个 payload 的 EOF 出现，之后从帧首开始收 */
-        if (eof) {
-            c->aligned = 1;
-            c->hasFid = 1;
-            c->lastFid = fid;
-            c->pendingLen = 0;
-        }
-        return;
-    }
+    c->isoBytes += len;
 
-    if (c->hasFid && fid != c->lastFid && c->pendingLen > 0) {
-        /* FID 变了但上一帧没收满：残帧丢弃 */
-        c->fidTog++;
-        c->drops++;
+    /* FID 翻转 = 新帧开始。上一帧正好收满就发布，没收满就丢掉在这里重新对齐。
+       这条路径不依赖 EOF：真机上这颗内窥镜复位后出现过 bmHeaderInfo 不再置 EOF 位、
+       数据一直进但永远拼不出一帧（pkts 在涨、eof 恒 0、画面全黑），靠 FID 兜住。 */
+    if (c->hasFid && fid != c->lastFid) {
+        if (c->pendingLen == c->frameCap) {
+            publish_frame(c);
+        } else if (c->pendingLen > 0) {
+            c->fidTog++;
+            c->shortCnt++;
+            c->shortSum += (long long) (c->frameCap - c->pendingLen);
+            c->drops++;
+        }
         c->pendingLen = 0;
+        c->aligned = 1;
     }
     c->hasFid = 1;
     c->lastFid = fid;
+
+    if (!c->aligned) {
+        /* 帧首对齐：开流时已在 start0 里置 1，这里只兜住万一被清掉的情况 */
+        c->aligned = 1;
+        c->pendingLen = 0;
+    }
 
     push_bytes(c, data, len);
 
@@ -186,8 +193,6 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
             c->drops++;
             c->pendingLen = 0;
         }
-    } else if (!c->strictEof && c->pendingLen >= c->frameCap) {
-        publish_frame(c);
     }
 }
 
@@ -917,8 +922,11 @@ Java_com_thinker91130_camport_UvcIsoc_start0(JNIEnv *env, jclass clz,
     c->bulk = bulk ? 1 : 0;
     c->bulkPayload = bulkPayload;
     /* 等时靠启动时等一个 EOF 对齐；批量也走同一规则（用 payload 的 EOF 位定帧边界） */
-    c->aligned = 0;
-    c->strictEof = c->bulk ? 0 : 1;
+    /* 开流后第一包就是帧首，直接开始攒；帧边界按「攒满 frameCap 即发布」，
+       EOF 只当作校验与更精确的收尾——设备不置 EOF 位时也能出图。
+       万一中途丢包导致相位偏移，靠 FID 翻转的那一次丢弃重新对齐。 */
+    c->aligned = 1;
+    c->strictEof = 0;
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
     if (c->pending == NULL || c->ready == NULL) {
@@ -1033,7 +1041,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[34] = {0};
+    jint values[35] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -1083,9 +1091,10 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[31] = g_ctx->shrinkCount;
         values[32] = g_ctx->minPkts;
         values[33] = g_ctx->infoOr;
+        values[34] = (jint) (g_ctx->isoBytes > 2147483647LL ? 2147483647LL : g_ctx->isoBytes);
     }
-    jintArray arr = (*env)->NewIntArray(env, 34);
-    (*env)->SetIntArrayRegion(env, arr, 0, 34, values);
+    jintArray arr = (*env)->NewIntArray(env, 35);
+    (*env)->SetIntArrayRegion(env, arr, 0, 35, values);
     return arr;
 }
 

@@ -60,8 +60,10 @@ public class MainActivity extends Activity {
     private final Runnable refreshSettled = this::refresh;
     /** 开流失败的退避重试；任何主动 stop/切换/拔线都必须撤销，避免对已消失的接口重试 */
     private Runnable pendingStartRetry;
-    /** 下次开流前先做设备级复位：插拔过一次、或上一轮开流/出流失败后都要复位 */
-    private boolean needReset;
+    /** 下次开流的档位：0 正常 / 1 软重开（多等一会不复位）/ 2 硬复位（USBDEVFS_RESET）。
+        复位能清掉控制器残留的等时预约，但会让个别设备进入降级出流状态，
+        所以先软后硬，别每轮都复位。 */
+    private int startMode;
     /** 停滞自愈的重试次数：连续几次都拉不回来就停下，提示用户拔插，不要无限重开 */
     private volatile int recoverAttempts;
 
@@ -122,8 +124,9 @@ public class MainActivity extends Activity {
             if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 lastAttachAt = SystemClock.elapsedRealtime();
                 permissionAsked.clear();
-                /* 热插拔后端点上的等时预约不一定是干净的，这一轮开流先复位一次 */
-                needReset = true;
+                /* 刚插上：端口要先枚举稳定（startIfReady 里另有 700ms 门槛），
+                   这一轮按正常档位开流，不主动复位——复位容易把这颗内窥镜打进降级出流 */
+                startMode = 0;
                 recoverAttempts = 0;
             } else if (ACTION_USB_PERMISSION.equals(action)) {
                 boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
@@ -612,10 +615,10 @@ public class MainActivity extends Activity {
         });
 
         try {
-            session.needReset(needReset);
+            session.startMode(startMode);
             session.start();
             startAttempts = 0;
-            needReset = false;
+            startMode = 0;
             runningSignature = streamSignature();
             emptyState.setVisibility(View.GONE);
             if (session != null) {
@@ -624,8 +627,8 @@ public class MainActivity extends Activity {
         } catch (UvcSession.Failure failure) {
             String reason = failure.getMessage();
             stopSession();
-            /* 失败多半是端点状态不干净（首投 ENOMEM / probe 后不出流），下一轮先复位 */
-            needReset = true;
+            /* 失败多半是端点状态不干净：先软重开一次，还不行再硬复位 */
+            startMode = startAttempts == 0 ? 1 : 2;
             startAttempts++;
             if (startAttempts <= 2) {
                 /* 上一进程可能还没把接口放干净，退避后再试一次 */
@@ -664,9 +667,9 @@ public class MainActivity extends Activity {
         }
         recoverAttempts++;
         Diag.log(this, "recover start try=" + recoverAttempts);
-        if (recoverAttempts > 3) {
+        if (recoverAttempts > 2) {
             stopSession();
-            needReset = true;
+            startMode = 0;
             statLine1.setText("设备未出流");
             statLine2.setText("已尝试自动恢复失败 · 拔插一次或点此重试");
             statLine2.setOnClickListener(v -> {
@@ -677,7 +680,8 @@ public class MainActivity extends Activity {
             emptyState.setVisibility(View.VISIBLE);
             return;
         }
-        needReset = true;
+        /* 第 1 次软重开，第 2 次才复位；复位过的设备若出流异常，下一次又回到软重开 */
+        startMode = recoverAttempts == 1 ? 1 : 2;
         stopSession();
         statLine1.setText("正在恢复画面…");
         statLine2.setText("第 " + recoverAttempts + " 次重开");

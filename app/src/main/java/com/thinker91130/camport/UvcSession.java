@@ -55,9 +55,15 @@ public final class UvcSession {
     private String state = "";
     /** 开流前是否先做设备级复位：热插拔/上次异常退出后必须做一次 */
     private boolean resetFirst;
+    /** 开流前的额外等待：软重开时给设备一点时间把端点放干净，不做复位 */
+    private int settleMs;
 
-    public UvcSession needReset(boolean value) {
-        resetFirst = value;
+    public UvcSession startMode(int mode) {
+        /* 0 正常；1 软重开（多等一会，不复位）；2 硬复位（USBDEVFS_RESET）
+           复位能清掉控制器上残留的等时预约，但也会让个别设备进入降级出流状态，
+           所以只在确实提交失败/彻底没包时才用，别每轮都复位。 */
+        resetFirst = mode >= 2;
+        settleMs = mode == 1 ? 320 : 0;
         return this;
     }
 
@@ -138,6 +144,9 @@ public final class UvcSession {
 
         /* 必须在 claim 之前复位：复位会清掉配置与端点状态（含上一次挂死没释放的等时预约）。
            复位后设备要重新把配置挂回去，等一小段再读描述符/claim，否则控制传输容易超时。 */
+        if (settleMs > 0) {
+            SystemClock.sleep(settleMs);
+        }
         if (resetFirst && !bulk) {
             int rc = -1;
             try {
@@ -271,7 +280,8 @@ public final class UvcSession {
         try {
             int[] st = UvcIsoc.stats();
             Diag.log(context, "start queue=" + at(st, 22) + "x" + at(st, 23) + "p submitErr="
-                    + at(st, 24) + " reset=" + (resetFirst ? 1 : 0));
+                    + at(st, 24) + " reset=" + (resetFirst ? 1 : 0)
+                    + (settleMs > 0 ? " settle=1" : ""));
         } catch (Throwable ignored) {
         }
 
@@ -487,6 +497,7 @@ public final class UvcSession {
            数字会整屏冻结、画面停在最后一帧。这里按「包数是否还在涨」判停滞。 */
         long lastCheck = SystemClock.elapsedRealtime();
         long lastMove = lastCheck;
+        long startedAt = lastCheck;
         int seenPkts = -1;
         int seenFrames = -1;
         boolean stallReported = false;
@@ -508,6 +519,12 @@ public final class UvcSession {
                             + " queue=" + at(ws, 22) + "x" + at(ws, 23) + "p");
                     listener.onStall();
                 }
+                /* 包在涨但一帧也拼不出来：以前会一直黑屏刷数据，这里同样交出去重开 */
+                if (!stallReported && nativeFrames == 0 && now - startedAt > 2200) {
+                    stallReported = true;
+                    Diag.log(context, "stall no-frame pkts=" + pkts + " bytes=" + at(ws, 34));
+                    listener.onStall();
+                }
             }
             if (now - lastDiag >= 1000) {
                 lastDiag = now;
@@ -521,7 +538,8 @@ public final class UvcSession {
                         + " tail=" + at(st, 21) + " infoOr=0x" + Integer.toHexString(at(st, 33))
                         + " fidT=" + at(st, 16) + " eofD1=" + at(st, 15)
                         + " loose=" + at(st, 8))
-                        : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " eof=" + at(st, 15)
+                        : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " bytes=" + at(st, 34)
+                        + " eof=" + at(st, 15)
                         + " fidTog=" + at(st, 16) + " short=" + at(st, 17)
                         + " shortAvg=" + at(st, 18) + " pktErrX=" + at(st, 19)
                         + " pktErrO=" + at(st, 20)
