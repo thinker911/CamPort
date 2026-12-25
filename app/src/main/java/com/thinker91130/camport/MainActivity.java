@@ -82,22 +82,24 @@ public class MainActivity extends Activity {
     private volatile boolean pumping = true;
     private Thread pumpThread;
 
-    /** 镜像：自动模式下内窥镜（等时设备）默认左右镜像，采集卡不镜像；手动按两个开关走 */
+    /** 镜像：自动模式下内窥镜（等时设备）默认左右镜像；手动按两个开关走。
+     *  采集卡（bulk）帧行序与纹理原点相反，叠加一层固定垂直校正，用户的上下镜像再异或其上。 */
     private void applyMirror(DeviceScanner.Dev dev) {
         if (renderer == null) {
             return;
         }
         boolean auto = Prefs.getInt(this, Prefs.MIRROR_MODE, -1) != 0;
         boolean h;
-        boolean v;
+        boolean userV;
         if (auto) {
             h = dev != null && dev.isIso();
-            v = false;
+            userV = false;
         } else {
             h = Prefs.getBool(this, Prefs.MIRROR_H, false);
-            v = Prefs.getBool(this, Prefs.MIRROR_V, false);
+            userV = Prefs.getBool(this, Prefs.MIRROR_V, false);
         }
-        renderer.setMirror(h, v);
+        boolean sourceFlipV = dev != null && dev.hasBulkVideo;
+        renderer.setMirror(h, userV ^ sourceFlipV);
     }
     private String runningSignature;
     private boolean cameraPrompted;
