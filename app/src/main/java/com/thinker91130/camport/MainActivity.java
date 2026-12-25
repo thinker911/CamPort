@@ -62,6 +62,8 @@ public class MainActivity extends Activity {
     /** 拍照：置位后由下一帧取走并落盘 */
     private volatile boolean photoWanted;
     private Recorder recorder;
+    private Recorder recHolder;          /* 正在准备中的录制，stopSession 时也要收掉 */
+    private volatile boolean startingRecording;
     private final java.util.concurrent.ExecutorService photoPool =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
@@ -355,29 +357,63 @@ public class MainActivity extends Activity {
         hint("已抓取当前帧");
     }
 
+    /** 录制开关：编码器创建与收尾都不放在 UI 线程，按钮状态即时切换，点一次就一定有一次反馈 */
     private void toggleRecord() {
+        if (startingRecording) {
+            hint("编码器正在准备，稍等一下");
+            return;
+        }
         if (recorder != null) {
             Recorder rec = recorder;
             recorder = null;
-            String name = rec.stop();
             setRecordingUi(false);
-            hint(name == null ? "录像已停止" : "已保存 " + name);
+            hint("正在保存录像…");
+            new Thread(() -> {
+                String name = null;
+                try {
+                    name = rec.stop();
+                } catch (Throwable ignored) {
+                }
+                final String n = name;
+                runOnUiThread(() -> hint(n == null ? "录像已停止" : "已保存 " + n));
+            }, "camport-rec-stop").start();
             return;
         }
         if (session == null) {
             hint("还没开流，先等画面出来");
             return;
         }
-        Recorder rec = new Recorder();
-        try {
-            rec.start(this, session.width(), session.height(), 30, currentRotation);
-        } catch (Throwable t) {
-            hint("录像启动失败：" + (t.getMessage() == null ? "编码器不可用" : t.getMessage()));
-            return;
-        }
-        recorder = rec;
+        final int w = session.width();
+        final int h = session.height();
+        final int rot = currentRotation;
+        final Recorder rec = new Recorder();
+        startingRecording = true;
+        recHolder = rec;               /* 准备期间也要能被 stopSession 收掉 */
         setRecordingUi(true);
         hint("开始录制");
+        new Thread(() -> {
+            try {
+                rec.start(this, w, h, 30, rot);
+                runOnUiThread(() -> {
+                    startingRecording = false;
+                    if (recHolder == rec) {
+                        recorder = rec;
+                    }
+                });
+            } catch (Throwable t) {
+                final String msg = t.getMessage() == null ? "编码器不可用" : t.getMessage();
+                runOnUiThread(() -> {
+                    startingRecording = false;
+                    recHolder = null;
+                    setRecordingUi(false);
+                    hint("录像启动失败：" + msg);
+                });
+                try {
+                    rec.stop();
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "camport-rec-start").start();
     }
 
     private void setRecordingUi(boolean on) {
@@ -551,11 +587,18 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void stopSession() {
-        if (recorder != null) {
-            Recorder rec = recorder;
+        if (recorder != null || recHolder != null) {
+            Recorder rec = recorder != null ? recorder : recHolder;
             recorder = null;
-            rec.stop();
+            recHolder = null;
+            startingRecording = false;
             setRecordingUi(false);
+            new Thread(() -> {
+                try {
+                    rec.stop();
+                } catch (Throwable ignored) {
+                }
+            }, "camport-rec-stop").start();
         }
         if (session != null) {
             Diag.log(this, "stop session");

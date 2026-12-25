@@ -222,7 +222,13 @@ public final class Recorder {
     }
 
     private void drain(boolean end) {
+        /* 收尾时编码器可能一直 TRY_AGAIN_LATER（没有 EOS），必须给死循环加上限，
+           否则 stop() 会把调用线程（UI 线程）卡死，按钮就再也点不动了 */
+        long deadline = System.nanoTime() + 300_000_000L;
         while (true) {
+            if (end && System.nanoTime() > deadline) {
+                return;
+            }
             int out;
             try {
                 out = codec.dequeueOutputBuffer(info, end ? 8000 : 0);
@@ -231,6 +237,9 @@ public final class Recorder {
             }
             if (out == MediaCodec.INFO_TRY_AGAIN_LATER) {
                 if (!end) {
+                    return;
+                }
+                if (System.nanoTime() > deadline) {
                     return;
                 }
             } else if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
