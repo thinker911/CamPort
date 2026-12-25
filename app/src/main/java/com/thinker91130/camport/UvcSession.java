@@ -24,9 +24,6 @@ public final class UvcSession {
         void onStats(float fps, int frames, int drops);
 
         void onState(String message);
-
-        /** 开流成功但端点不再出数据（热插拔后控制器没调度端点），交给上层拆解重开 */
-        void onStall();
     }
 
     public static final class Failure extends Exception {
@@ -53,19 +50,6 @@ public final class UvcSession {
     private int width;
     private int height;
     private String state = "";
-    /** 开流前是否先做设备级复位：热插拔/上次异常退出后必须做一次 */
-    private boolean resetFirst;
-    /** 开流前的额外等待：软重开时给设备一点时间把端点放干净，不做复位 */
-    private int settleMs;
-
-    public UvcSession startMode(int mode) {
-        /* 0 正常；1 软重开（多等一会，不复位）；2 硬复位（USBDEVFS_RESET）
-           复位能清掉控制器上残留的等时预约，但也会让个别设备进入降级出流状态，
-           所以只在确实提交失败/彻底没包时才用，别每轮都复位。 */
-        resetFirst = mode >= 2;
-        settleMs = mode == 1 ? 320 : 0;
-        return this;
-    }
 
     public UvcSession(Context context, DeviceScanner.Dev target, Listener listener) {
         this.context = context.getApplicationContext();
@@ -140,24 +124,6 @@ public final class UvcSession {
         connection = manager.openDevice(device);
         if (connection == null) {
             throw fail("打开设备失败");
-        }
-
-        /* 必须在 claim 之前复位：复位会清掉配置与端点状态（含上一次挂死没释放的等时预约）。
-           复位后设备要重新把配置挂回去，等一小段再读描述符/claim，否则控制传输容易超时。 */
-        if (settleMs > 0) {
-            SystemClock.sleep(settleMs);
-        }
-        if (resetFirst && !bulk) {
-            int rc = -1;
-            try {
-                rc = UvcIsoc.resetDevice(connection.getFileDescriptor());
-            } catch (Throwable t) {
-                Diag.log(context, "reset 异常 " + t);
-            }
-            Diag.log(context, "reset device rc=" + rc);
-            if (rc == 0) {
-                SystemClock.sleep(260);
-            }
         }
 
         byte[] raw = null;
@@ -275,15 +241,6 @@ public final class UvcSession {
                 + " bulk=" + bulk + " frameCap=" + frameSize);
         Log.i(TAG, "stream started urbs=" + started + " " + width + "x" + height
                 + " interval=" + interval);
-
-        /* 首投的真实档位：包数被 native 降级过就说明 16 包那一档被控制器拒了（ENOMEM） */
-        try {
-            int[] st = UvcIsoc.stats();
-            Diag.log(context, "start queue=" + at(st, 22) + "x" + at(st, 23) + "p submitErr="
-                    + at(st, 24) + " reset=" + (resetFirst ? 1 : 0)
-                    + (settleMs > 0 ? " settle=1" : ""));
-        } catch (Throwable ignored) {
-        }
 
         running = true;
         worker = new Thread(() -> loop(frameSize), "camport-frames");
@@ -493,39 +450,9 @@ public final class UvcSession {
         long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
-        /* 存活看门狗：等时端点若被控制器停了调度，URB 既不完成也不报错，
-           数字会整屏冻结、画面停在最后一帧。这里按「包数是否还在涨」判停滞。 */
-        long lastCheck = SystemClock.elapsedRealtime();
-        long lastMove = lastCheck;
-        long startedAt = lastCheck;
-        int seenPkts = -1;
-        int seenFrames = -1;
-        boolean stallReported = false;
         while (running && gen == SESSION_GEN.get()) {
             int n = UvcIsoc.poll(buffer);
             long now = SystemClock.elapsedRealtime();
-            if (!bulkMode && now - lastCheck >= 250) {
-                lastCheck = now;
-                int[] ws = UvcIsoc.stats();
-                int pkts = at(ws, 13);
-                int nativeFrames = at(ws, 0);
-                if (pkts != seenPkts || nativeFrames != seenFrames) {
-                    seenPkts = pkts;
-                    seenFrames = nativeFrames;
-                    lastMove = now;
-                } else if (!stallReported && now - lastMove > 800) {
-                    stallReported = true;
-                    Diag.log(context, "stall pkts=" + pkts + " frames=" + nativeFrames
-                            + " queue=" + at(ws, 22) + "x" + at(ws, 23) + "p");
-                    listener.onStall();
-                }
-                /* 包在涨但一帧也拼不出来：以前会一直黑屏刷数据，这里同样交出去重开 */
-                if (!stallReported && nativeFrames == 0 && now - startedAt > 2200) {
-                    stallReported = true;
-                    Diag.log(context, "stall no-frame pkts=" + pkts + " bytes=" + at(ws, 34));
-                    listener.onStall();
-                }
-            }
             if (now - lastDiag >= 1000) {
                 lastDiag = now;
                 int[] st = UvcIsoc.stats();
@@ -538,8 +465,7 @@ public final class UvcSession {
                         + " tail=" + at(st, 21) + " infoOr=0x" + Integer.toHexString(at(st, 33))
                         + " fidT=" + at(st, 16) + " eofD1=" + at(st, 15)
                         + " loose=" + at(st, 8))
-                        : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " bytes=" + at(st, 34)
-                        + " eof=" + at(st, 15)
+                        : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " eof=" + at(st, 15)
                         + " fidTog=" + at(st, 16) + " short=" + at(st, 17)
                         + " shortAvg=" + at(st, 18) + " pktErrX=" + at(st, 19)
                         + " pktErrO=" + at(st, 20)

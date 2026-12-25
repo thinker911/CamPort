@@ -50,22 +50,18 @@ public class MainActivity extends Activity {
     private YuvRenderer renderer;
     private UvcSession session;
     private String sessionDevice;
+    /** 当前会话对应的 UsbDevice 枚举 id：同一物理口换设备/拔插重枚举后路径名可能相同，
+     *  不能再用 /dev/bus/usb 路径判断是不是同一台（0.3.37 热切换无画面的根因） */
+    private int sessionDeviceId = -1;
 
     private long lastStartAt;
+    /** 上一次 stop 的时刻：isoc/bulk 释放接口与控制器带宽是异步的，停后留一个短 settle */
+    private long lastStopAt;
+    /** 会话对齐世代：stop/切换后，旧的延迟重试必须作废，不能拆掉新会话 */
+    private int alignGen;
+    /** 切换设备时 settle 后的延迟对齐任务，stop/拔线时撤销 */
+    private Runnable pendingAlign;
     private DeviceScanner.Dev currentDev;
-
-    /** Activity 是否在前台：后台（如设置页）只刷新设备列表，不抢 USB claim，回 onResume 再开流 */
-    private boolean foreground;
-    /** USB 插拔/权限广播合并防抖，避免 DETACH+ATTACH 抖动在十几毫秒内触发两轮 stop/start */
-    private final Runnable refreshSettled = this::refresh;
-    /** 开流失败的退避重试；任何主动 stop/切换/拔线都必须撤销，避免对已消失的接口重试 */
-    private Runnable pendingStartRetry;
-    /** 下次开流的档位：0 正常 / 1 软重开（多等一会不复位）/ 2 硬复位（USBDEVFS_RESET）。
-        复位能清掉控制器残留的等时预约，但会让个别设备进入降级出流状态，
-        所以先软后硬，别每轮都复位。 */
-    private int startMode;
-    /** 停滞自愈的重试次数：连续几次都拉不回来就停下，提示用户拔插，不要无限重开 */
-    private volatile int recoverAttempts;
 
     /** 进程启动时刻：冷启动后系统授权要一两秒才写回，这段时间要持续复查 */
     private long bootAt;
@@ -124,17 +120,13 @@ public class MainActivity extends Activity {
             if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 lastAttachAt = SystemClock.elapsedRealtime();
                 permissionAsked.clear();
-                /* 刚插上：端口要先枚举稳定（startIfReady 里另有 700ms 门槛），
-                   这一轮按正常档位开流，不主动复位——复位容易把这颗内窥镜打进降级出流 */
-                startMode = 0;
-                recoverAttempts = 0;
             } else if (ACTION_USB_PERMISSION.equals(action)) {
                 boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
                 if (!granted) {
                     statLine2.setText("未获得授权 · 插线后请在系统弹窗点确定");
                 }
             }
-            scheduleRefresh();
+            refresh();
             if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 /* 系统授权是异步写回的，稍后再复查两次 */
                 ui.postDelayed(MainActivity.this::refresh, 400);
@@ -205,8 +197,8 @@ public class MainActivity extends Activity {
         pumpThread.setPriority(Thread.NORM_PRIORITY - 1);
         pumpThread.start();
 
-        /* 0.3.34 前 YuvRenderer 的越界崩溃是历史栈，边界保护已上线；清一次旧记录，避免报告一直误导。
-           之后若再崩溃，CrashLog 会重新写入并出现在下一份报告里。 */
+        /* 0.3.34 前 YuvRenderer 的越界崩溃是历史栈，边界保护已上线；清一次旧记录，
+           之后若再崩溃 CrashLog 会重新写入。 */
         if (!Prefs.getBool(this, "old_crash_cleared_0334", false)) {
             CrashLog.clear(this);
             Prefs.setBool(this, "old_crash_cleared_0334", true);
@@ -229,10 +221,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        foreground = true;
-        if (surface != null) {
-            surface.onResume();
-        }
         applyViewPrefs();
         if (session != null && !streamSignature().equals(runningSignature)) {
             /* 设置页改过格式/帧率，回来重新开流 */
@@ -248,10 +236,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        foreground = false;
-        if (surface != null) {
-            surface.onPause();
-        }
         /* 只在真正销毁时断流：切到设置页或别的 App 再回来要保持画面 */
         if (isFinishing()) {
             stopSession();
@@ -464,12 +448,6 @@ public class MainActivity extends Activity {
 
     // ---------------- 采集会话 ----------------
 
-    /** USB 广播可能在拔插瞬间连发 DETACH/ATTACH/权限多条，合并到抖动结束后只对齐一次 */
-    private void scheduleRefresh() {
-        ui.removeCallbacks(refreshSettled);
-        ui.postDelayed(refreshSettled, 300);
-    }
-
     private void refresh() {
         DeviceScanner.Dev dev = DeviceScanner.primary(this);
         currentDev = dev;
@@ -479,18 +457,27 @@ public class MainActivity extends Activity {
         emptyState.setVisibility(has ? View.GONE : View.VISIBLE);
         capsuleBar.setAlpha(1f);
 
-        if (foreground) {
-            if (!has) {
-                stopSession();
-                statLine1.setText("未连接");
-                statLine2.setText("");
-            } else if (session != null && !dev.device.getDeviceName().equals(sessionDevice)) {
-                // 换成另一台设备了，先停旧的（同步释放接口）再开新的
-                stopSession();
-                startIfReady(dev);
-            } else if (session == null) {
-                startIfReady(dev);
+        if (!has) {
+            stopSession();
+            statLine1.setText("未连接");
+            statLine2.setText("");
+        } else if (session != null && dev.device.getDeviceId() != sessionDeviceId) {
+            // 换成另一台设备，或同一物理口拔插后重新枚举（路径名可能仍是同一个）：
+            // 先同步停旧会话释放接口，settle 一小段再开新的，避免 isoc/bulk 带宽释放没完成
+            stopSession();
+            final int gen = alignGen;
+            if (pendingAlign != null) {
+                ui.removeCallbacks(pendingAlign);
             }
+            pendingAlign = () -> {
+                pendingAlign = null;
+                if (gen == alignGen && session == null) {
+                    refresh();
+                }
+            };
+            ui.postDelayed(pendingAlign, 320);
+        } else if (session == null) {
+            startIfReady(dev);
         }
         applyOrientation(dev);
         updateRotateAvailability(dev);
@@ -500,17 +487,9 @@ public class MainActivity extends Activity {
     private void startIfReady(DeviceScanner.Dev dev) {
         statLine1.setText(dev.label);
         if (usbManager.hasPermission(dev.device)) {
-            long sinceAttach = SystemClock.elapsedRealtime() - lastAttachAt;
-            if (lastAttachAt > 0 && sinceAttach < 700) {
-                /* 刚插上：端口枚举/复位还没稳定，这时候 probe+alt=1 拿到的端点
-                   控制器往往不调度，等一会儿再开，别抢在枚举尾巴上 */
-                statLine2.setText("设备接入中…");
-                ui.postDelayed(this::refresh, 250);
-                return;
-            }
             long now = SystemClock.elapsedRealtime();
-            if (now - lastStartAt < 800) {
-                /* 刚停过流，冷却一下再开；顺手补一次复查，别让冷却把重开动作吞掉 */
+            if (now - lastStartAt < 800 || now - lastStopAt < 320) {
+                /* 刚开过/刚停过流，冷却一下；必须补一次复查，否则这个启动请求会被直接吞掉 */
                 ui.postDelayed(this::refresh, 220);
                 return;
             }
@@ -558,12 +537,12 @@ public class MainActivity extends Activity {
             return;
         }
         sessionDevice = dev.device.getDeviceName();
+        sessionDeviceId = dev.device.getDeviceId();
         applyViewPrefs();
 
         session = new UvcSession(this, dev, new UvcSession.Listener() {
             @Override
             public void onFrame(byte[] data, int length, int width, int height) {
-                recoverAttempts = 0;        /* 有帧进来就说明链路是活的，自愈计数归零 */
                 YuvRenderer r = renderer;
                 GLSurfaceView s = surface;
                 if (r == null || s == null) {
@@ -607,18 +586,11 @@ public class MainActivity extends Activity {
             public void onState(String message) {
                 runOnUiThread(() -> hint(message));
             }
-
-            @Override
-            public void onStall() {
-                runOnUiThread(MainActivity.this::recoverFromStall);
-            }
         });
 
         try {
-            session.startMode(startMode);
             session.start();
             startAttempts = 0;
-            startMode = 0;
             runningSignature = streamSignature();
             emptyState.setVisibility(View.GONE);
             if (session != null) {
@@ -627,22 +599,18 @@ public class MainActivity extends Activity {
         } catch (UvcSession.Failure failure) {
             String reason = failure.getMessage();
             stopSession();
-            /* 失败多半是端点状态不干净：先软重开一次，还不行再硬复位 */
-            startMode = startAttempts == 0 ? 1 : 2;
             startAttempts++;
             if (startAttempts <= 2) {
-                /* 上一进程可能还没把接口放干净，退避后再试一次 */
+                /* 上一进程可能还没把接口放干净，退避后再试一次；
+                   等待期间若已拔线/切换/手动停止，世代变化，这次重试作废 */
+                final int gen = alignGen;
                 statLine1.setText("正在重连…");
                 statLine2.setText(reason == null ? "" : reason);
-                final long delay = 600L * startAttempts;
-                pendingStartRetry = () -> {
-                    pendingStartRetry = null;
-                    /* 退避期间若已拔线、切到后台或已有会话，就不要再抢接口 */
-                    if (foreground && session == null) {
+                ui.postDelayed(() -> {
+                    if (gen == alignGen) {
                         refresh();
                     }
-                };
-                ui.postDelayed(pendingStartRetry, delay);
+                }, 600L * startAttempts);
                 return;
             }
             statLine1.setText("开流失败");
@@ -656,49 +624,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    /**
-     * 开流成功但端点不出数据（热插拔后控制器没调度端点）：画面停在最后一帧，
-     * 以前只能清后台重进。这里整段拆掉、复位设备、退避后重开，最多 3 次；
-     * 都拉不回来就明确提示拔插，别让用户对着冻结画面猜。
-     */
-    private void recoverFromStall() {
-        if (session == null) {
-            return;
-        }
-        recoverAttempts++;
-        Diag.log(this, "recover start try=" + recoverAttempts);
-        if (recoverAttempts > 2) {
-            stopSession();
-            startMode = 0;
-            statLine1.setText("设备未出流");
-            statLine2.setText("已尝试自动恢复失败 · 拔插一次或点此重试");
-            statLine2.setOnClickListener(v -> {
-                recoverAttempts = 0;
-                startAttempts = 0;
-                refresh();
-            });
-            emptyState.setVisibility(View.VISIBLE);
-            return;
-        }
-        /* 第 1 次软重开，第 2 次才复位；复位过的设备若出流异常，下一次又回到软重开 */
-        startMode = recoverAttempts == 1 ? 1 : 2;
-        stopSession();
-        statLine1.setText("正在恢复画面…");
-        statLine2.setText("第 " + recoverAttempts + " 次重开");
-        final long delay = 350L * recoverAttempts;
-        pendingStartRetry = () -> {
-            pendingStartRetry = null;
-            if (foreground && session == null) {
-                refresh();
-            }
-        };
-        ui.postDelayed(pendingStartRetry, delay);
-    }
-
     private synchronized void stopSession() {
-        if (pendingStartRetry != null) {
-            ui.removeCallbacks(pendingStartRetry);
-            pendingStartRetry = null;
+        alignGen++;
+        lastStopAt = SystemClock.elapsedRealtime();
+        if (pendingAlign != null) {
+            ui.removeCallbacks(pendingAlign);
+            pendingAlign = null;
         }
         if (recorder != null || recHolder != null) {
             Recorder rec = recorder != null ? recorder : recHolder;
@@ -722,6 +653,7 @@ public class MainActivity extends Activity {
             session = null;
         }
         sessionDevice = null;
+        sessionDeviceId = -1;
     }
 
     private void applyViewPrefs() {
