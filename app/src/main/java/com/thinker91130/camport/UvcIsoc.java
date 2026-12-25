@@ -29,6 +29,14 @@ public final class UvcIsoc {
 
     public static native void stop();
 
+    /**
+     * 设备级复位（usbfs USBDEVFS_RESET）。只在 claim 之前调用：热插拔后端点上的
+     * 等时预约若没被释放，控制器会拒绝调度，表现为提交 ENOMEM 或 URB 永不完成。
+     *
+     * @return 0 成功，负数为 -errno
+     */
+    public static native int resetDevice(int fd);
+
     /** {帧数, 错误数, 丢弃数} */
     public static native int[] stats();
 

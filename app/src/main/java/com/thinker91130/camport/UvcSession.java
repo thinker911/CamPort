@@ -24,6 +24,9 @@ public final class UvcSession {
         void onStats(float fps, int frames, int drops);
 
         void onState(String message);
+
+        /** 开流成功但端点不再出数据（热插拔后控制器没调度端点），交给上层拆解重开 */
+        void onStall();
     }
 
     public static final class Failure extends Exception {
@@ -50,6 +53,13 @@ public final class UvcSession {
     private int width;
     private int height;
     private String state = "";
+    /** 开流前是否先做设备级复位：热插拔/上次异常退出后必须做一次 */
+    private boolean resetFirst;
+
+    public UvcSession needReset(boolean value) {
+        resetFirst = value;
+        return this;
+    }
 
     public UvcSession(Context context, DeviceScanner.Dev target, Listener listener) {
         this.context = context.getApplicationContext();
@@ -124,6 +134,21 @@ public final class UvcSession {
         connection = manager.openDevice(device);
         if (connection == null) {
             throw fail("打开设备失败");
+        }
+
+        /* 必须在 claim 之前复位：复位会清掉配置与端点状态（含上一次挂死没释放的等时预约）。
+           复位后设备要重新把配置挂回去，等一小段再读描述符/claim，否则控制传输容易超时。 */
+        if (resetFirst && !bulk) {
+            int rc = -1;
+            try {
+                rc = UvcIsoc.resetDevice(connection.getFileDescriptor());
+            } catch (Throwable t) {
+                Diag.log(context, "reset 异常 " + t);
+            }
+            Diag.log(context, "reset device rc=" + rc);
+            if (rc == 0) {
+                SystemClock.sleep(260);
+            }
         }
 
         byte[] raw = null;
@@ -241,6 +266,14 @@ public final class UvcSession {
                 + " bulk=" + bulk + " frameCap=" + frameSize);
         Log.i(TAG, "stream started urbs=" + started + " " + width + "x" + height
                 + " interval=" + interval);
+
+        /* 首投的真实档位：包数被 native 降级过就说明 16 包那一档被控制器拒了（ENOMEM） */
+        try {
+            int[] st = UvcIsoc.stats();
+            Diag.log(context, "start queue=" + at(st, 22) + "x" + at(st, 23) + "p submitErr="
+                    + at(st, 24) + " reset=" + (resetFirst ? 1 : 0));
+        } catch (Throwable ignored) {
+        }
 
         running = true;
         worker = new Thread(() -> loop(frameSize), "camport-frames");
@@ -450,9 +483,32 @@ public final class UvcSession {
         long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
+        /* 存活看门狗：等时端点若被控制器停了调度，URB 既不完成也不报错，
+           数字会整屏冻结、画面停在最后一帧。这里按「包数是否还在涨」判停滞。 */
+        long lastCheck = SystemClock.elapsedRealtime();
+        long lastMove = lastCheck;
+        int seenPkts = -1;
+        int seenFrames = -1;
+        boolean stallReported = false;
         while (running && gen == SESSION_GEN.get()) {
             int n = UvcIsoc.poll(buffer);
             long now = SystemClock.elapsedRealtime();
+            if (!bulkMode && now - lastCheck >= 250) {
+                lastCheck = now;
+                int[] ws = UvcIsoc.stats();
+                int pkts = at(ws, 13);
+                int nativeFrames = at(ws, 0);
+                if (pkts != seenPkts || nativeFrames != seenFrames) {
+                    seenPkts = pkts;
+                    seenFrames = nativeFrames;
+                    lastMove = now;
+                } else if (!stallReported && now - lastMove > 800) {
+                    stallReported = true;
+                    Diag.log(context, "stall pkts=" + pkts + " frames=" + nativeFrames
+                            + " queue=" + at(ws, 22) + "x" + at(ws, 23) + "p");
+                    listener.onStall();
+                }
+            }
             if (now - lastDiag >= 1000) {
                 lastDiag = now;
                 int[] st = UvcIsoc.stats();

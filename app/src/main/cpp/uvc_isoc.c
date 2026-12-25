@@ -1109,6 +1109,26 @@ Java_com_thinker91130_camport_UvcIsoc_lastError(JNIEnv *env, jclass clz) {
     return (*env)->NewStringUTF(env, g_lastError);
 }
 
+/* 设备级复位（USBDEVFS_RESET）：拔线时端点上的等时预约没被体面释放，
+   重插后 xHCI 会对同一个端点拒绝调度（提交 ENOMEM 或干脆不完成 URB）。
+   复位一次把设备拉回未配置状态，之后由 Java 重新 claim / probe / alt=1。
+   注意：复位会清掉设备配置与端点状态，调用方必须在 claim 之前调，并留出枚举稳定的时间。 */
+JNIEXPORT jint JNICALL
+Java_com_thinker91130_camport_UvcIsoc_resetDevice(JNIEnv *env, jclass clz, jint fd) {
+    (void) env;
+    (void) clz;
+    if (fd < 0) {
+        return -1;
+    }
+    if (ioctl(fd, USBDEVFS_RESET, 0) != 0) {
+        set_error("USBDEVFS_RESET");
+        LOGE("USBDEVFS_RESET fd=%d failed: %s", fd, strerror(errno));
+        return -errno;
+    }
+    LOGI("USBDEVFS_RESET fd=%d ok", fd);
+    return 0;
+}
+
 JNIEXPORT void JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stop(JNIEnv *env, jclass clz) {
     (void) env;

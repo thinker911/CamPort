@@ -60,6 +60,10 @@ public class MainActivity extends Activity {
     private final Runnable refreshSettled = this::refresh;
     /** 开流失败的退避重试；任何主动 stop/切换/拔线都必须撤销，避免对已消失的接口重试 */
     private Runnable pendingStartRetry;
+    /** 下次开流前先做设备级复位：插拔过一次、或上一轮开流/出流失败后都要复位 */
+    private boolean needReset;
+    /** 停滞自愈的重试次数：连续几次都拉不回来就停下，提示用户拔插，不要无限重开 */
+    private volatile int recoverAttempts;
 
     /** 进程启动时刻：冷启动后系统授权要一两秒才写回，这段时间要持续复查 */
     private long bootAt;
@@ -118,6 +122,9 @@ public class MainActivity extends Activity {
             if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 lastAttachAt = SystemClock.elapsedRealtime();
                 permissionAsked.clear();
+                /* 热插拔后端点上的等时预约不一定是干净的，这一轮开流先复位一次 */
+                needReset = true;
+                recoverAttempts = 0;
             } else if (ACTION_USB_PERMISSION.equals(action)) {
                 boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
                 if (!granted) {
@@ -490,9 +497,19 @@ public class MainActivity extends Activity {
     private void startIfReady(DeviceScanner.Dev dev) {
         statLine1.setText(dev.label);
         if (usbManager.hasPermission(dev.device)) {
+            long sinceAttach = SystemClock.elapsedRealtime() - lastAttachAt;
+            if (lastAttachAt > 0 && sinceAttach < 700) {
+                /* 刚插上：端口枚举/复位还没稳定，这时候 probe+alt=1 拿到的端点
+                   控制器往往不调度，等一会儿再开，别抢在枚举尾巴上 */
+                statLine2.setText("设备接入中…");
+                ui.postDelayed(this::refresh, 250);
+                return;
+            }
             long now = SystemClock.elapsedRealtime();
             if (now - lastStartAt < 800) {
-                return;         /* 刚停过流，冷却一下再开 */
+                /* 刚停过流，冷却一下再开；顺手补一次复查，别让冷却把重开动作吞掉 */
+                ui.postDelayed(this::refresh, 220);
+                return;
             }
             lastStartAt = now;
             statLine2.setText(dev.isIso() ? "正在开流…" : "批量传输设备");
@@ -543,6 +560,7 @@ public class MainActivity extends Activity {
         session = new UvcSession(this, dev, new UvcSession.Listener() {
             @Override
             public void onFrame(byte[] data, int length, int width, int height) {
+                recoverAttempts = 0;        /* 有帧进来就说明链路是活的，自愈计数归零 */
                 YuvRenderer r = renderer;
                 GLSurfaceView s = surface;
                 if (r == null || s == null) {
@@ -586,11 +604,18 @@ public class MainActivity extends Activity {
             public void onState(String message) {
                 runOnUiThread(() -> hint(message));
             }
+
+            @Override
+            public void onStall() {
+                runOnUiThread(MainActivity.this::recoverFromStall);
+            }
         });
 
         try {
+            session.needReset(needReset);
             session.start();
             startAttempts = 0;
+            needReset = false;
             runningSignature = streamSignature();
             emptyState.setVisibility(View.GONE);
             if (session != null) {
@@ -599,6 +624,8 @@ public class MainActivity extends Activity {
         } catch (UvcSession.Failure failure) {
             String reason = failure.getMessage();
             stopSession();
+            /* 失败多半是端点状态不干净（首投 ENOMEM / probe 后不出流），下一轮先复位 */
+            needReset = true;
             startAttempts++;
             if (startAttempts <= 2) {
                 /* 上一进程可能还没把接口放干净，退避后再试一次 */
@@ -624,6 +651,44 @@ public class MainActivity extends Activity {
             });
             emptyState.setVisibility(View.VISIBLE);
         }
+    }
+
+    /**
+     * 开流成功但端点不出数据（热插拔后控制器没调度端点）：画面停在最后一帧，
+     * 以前只能清后台重进。这里整段拆掉、复位设备、退避后重开，最多 3 次；
+     * 都拉不回来就明确提示拔插，别让用户对着冻结画面猜。
+     */
+    private void recoverFromStall() {
+        if (session == null) {
+            return;
+        }
+        recoverAttempts++;
+        Diag.log(this, "recover start try=" + recoverAttempts);
+        if (recoverAttempts > 3) {
+            stopSession();
+            needReset = true;
+            statLine1.setText("设备未出流");
+            statLine2.setText("已尝试自动恢复失败 · 拔插一次或点此重试");
+            statLine2.setOnClickListener(v -> {
+                recoverAttempts = 0;
+                startAttempts = 0;
+                refresh();
+            });
+            emptyState.setVisibility(View.VISIBLE);
+            return;
+        }
+        needReset = true;
+        stopSession();
+        statLine1.setText("正在恢复画面…");
+        statLine2.setText("第 " + recoverAttempts + " 次重开");
+        final long delay = 350L * recoverAttempts;
+        pendingStartRetry = () -> {
+            pendingStartRetry = null;
+            if (foreground && session == null) {
+                refresh();
+            }
+        };
+        ui.postDelayed(pendingStartRetry, delay);
     }
 
     private synchronized void stopSession() {
