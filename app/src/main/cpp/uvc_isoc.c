@@ -88,6 +88,7 @@ typedef struct {
     int errResubmit;
     int urbsLost;
     int lastStatus;
+    int resubmitErrno;
     /* 重投失败的 URB 不丢，先存起来，每 200ms 再试着投回去（丢了队列深度就再也补不回来） */
     struct usbdevfs_urb *parkedUrbs[64];
     int parkedCount;
@@ -616,6 +617,9 @@ static void *uvc_thread(void *arg) {
         if (!back) {
             c->errors++;
             c->errResubmit++;
+            if (c->resubmitErrno == 0) {
+                c->resubmitErrno = errno;
+            }
             if (c->parkedCount < 64) {
                 c->parkedUrbs[c->parkedCount++] = u;
             } else {
@@ -737,10 +741,11 @@ static void release_ctx(uvc_t *c) {
 }
 
 JNIEXPORT jint JNICALL
-Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
-                                            jint fd, jint ep, jint maxPacket,
-                                            jint frameCap, jint numUrbs, jint packets,
-                                            jint bulkPayload, jboolean bulk) {
+Java_com_thinker91130_camport_UvcIsoc_start0(JNIEnv *env, jclass clz,
+                                             jint fd, jint ep, jint maxPacket,
+                                             jint frameCap, jint numUrbs, jint packets,
+                                             jint bulkPayload, jboolean bulk,
+                                             jint microFrames) {
     (void) env;
     (void) clz;
     if (g_ctx != NULL) {
@@ -791,13 +796,51 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         }
     }
 
-    /* 带宽/内存不足时逐级退让：优先砍每 URB 包数，URB 数（队列深度）尽量保住——
-       连续性靠的是有足够多 URB 在飞，1 个 URB 装 16 包远不如 16 个 URB 各装 1 包 */
+    /* 退让档位：
+       - 等时一条 URB 覆盖 packets 个微帧（1 微帧 = 125us），队列 urbs × packets 必须 ≥ 一帧的微帧数，
+         否则一帧还没收完队列就空了，必然断流。所以每 URB 包数有个下限，
+         先降包数到底限、再降 URB 数并按新 URB 数重算底限。
+       - 批量没有微帧概念，沿用原档位。 */
     int attempts = 0;
     int submitted = 0;
-    int packetsTry[4] = {packets, packets / 2, 2, 1};
-    int urbsTry[4] = {numUrbs, numUrbs, numUrbs, numUrbs / 2};
-    for (int i = 0; i < 4 && submitted <= 0; i++) {
+    int packetsTry[5];
+    int urbsTry[5];
+    if (c->bulk) {
+        packetsTry[0] = packets;      packetsTry[1] = packets / 2;
+        packetsTry[2] = 2;            packetsTry[3] = 1;
+        packetsTry[4] = 1;
+        urbsTry[0] = numUrbs;         urbsTry[1] = numUrbs;
+        urbsTry[2] = numUrbs;         urbsTry[3] = numUrbs / 2;
+        urbsTry[4] = numUrbs / 4;
+    } else {
+        int micro = microFrames > 0 ? microFrames : 0;
+        urbsTry[0] = numUrbs;
+        urbsTry[1] = numUrbs;
+        urbsTry[2] = numUrbs / 2 > 0 ? numUrbs / 2 : numUrbs;
+        urbsTry[3] = numUrbs / 4 > 0 ? numUrbs / 4 : 1;
+        urbsTry[4] = numUrbs / 8 > 0 ? numUrbs / 8 : 1;
+        for (int i = 0; i < 5; i++) {
+            int n = urbsTry[i];
+            int floorP = n > 0 ? (micro + n - 1) / n : 1;   /* 覆盖一帧所需的最小包数 */
+            if (floorP < 1) {
+                floorP = 1;
+            }
+            if (floorP > 64) {
+                floorP = 64;
+            }
+            /* 0 档按覆盖一帧取值；1 档回落到调用方原始包数（内存紧时的次优解） */
+            packetsTry[i] = (i == 0) ? (packets > floorP ? packets : floorP) : floorP;
+            if (packetsTry[i] < 1) {
+                packetsTry[i] = 1;
+            }
+            if (packetsTry[i] > 64) {
+                packetsTry[i] = 64;
+            }
+        }
+        LOGI("isoc coverage microFrames=%d floors=%d/%d/%d/%d/%d",
+             micro, packetsTry[0], packetsTry[1], packetsTry[2], packetsTry[3], packetsTry[4]);
+    }
+    for (int i = 0; i < 5 && submitted <= 0; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
         int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
         attempts++;
@@ -854,7 +897,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[30] = {0};
+    jint values[31] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -900,9 +943,10 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[27] = g_ctx->errResubmit;
         values[28] = g_ctx->parkedCount + g_ctx->urbsLost;   /* 当前没在飞的 URB 数 */
         values[29] = g_ctx->lastStatus;
+        values[30] = g_ctx->resubmitErrno;
     }
-    jintArray arr = (*env)->NewIntArray(env, 30);
-    (*env)->SetIntArrayRegion(env, arr, 0, 30, values);
+    jintArray arr = (*env)->NewIntArray(env, 31);
+    (*env)->SetIntArrayRegion(env, arr, 0, 31, values);
     return arr;
 }
 

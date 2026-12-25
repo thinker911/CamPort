@@ -118,6 +118,9 @@ public final class UvcSession {
         }
         boolean bulk = streamEp.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK;
 
+        if (connection != null) {
+            throw fail("会话已存在，拒绝重复开流");
+        }
         connection = manager.openDevice(device);
         if (connection == null) {
             throw fail("打开设备失败");
@@ -208,8 +211,13 @@ public final class UvcSession {
         this.urbs = urbs;
         this.bulkMode = bulk;
         gen = SESSION_GEN.incrementAndGet();
-        int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
-                maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
+        /* 一帧覆盖的微帧数（125us 一格），native 用它算「覆盖一帧」的最少包数 */
+        int microFrames = bulk ? 0 : (int) Math.ceil(Math.max(1, interval) / 1250.0);
+        Diag.log(context, "coverage microFrames=" + microFrames + " urbs=" + urbs
+                + " packets=" + packets + " maxPacket=" + maxPayload);
+        int started = UvcIsoc.start0(connection.getFileDescriptor(), streamEp.getAddress(),
+                maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk,
+                microFrames);
         if (started <= 0) {
             String err = safeLastError();
             if (!err.isEmpty()) {
@@ -246,15 +254,22 @@ public final class UvcSession {
                 t.interrupt();
             }
         }
+        /* 顺序：先让端点停发（alt=0），再把在飞的 URB 收回来。
+           反过来会让残余 URB 还挂在 alt=1 的端点上被作废，下一轮开流容易 ENOMEM */
+        if (connection != null && altZeroInterface != null) {
+            try {
+                connection.setInterface(altZeroInterface);
+                Diag.log(context, "setInterface alt=0 ok");
+            } catch (Throwable e2) {
+                Diag.log(context, "setInterface alt=0 err " + e2);
+            }
+        }
         try {
             UvcIsoc.stop();
         } catch (Throwable ignored) {
         }
         if (connection != null && streamInterface != null) {
             try {
-                if (altZeroInterface != null) {
-                    connection.setInterface(altZeroInterface);
-                }
                 connection.releaseInterface(streamInterface);
             } catch (Throwable ignored) {
             }
@@ -447,7 +462,8 @@ public final class UvcSession {
                         + " queue=" + at(st, 22) + "x" + at(st, 23) + "p"
                         + " submitErr=" + at(st, 24) + " reapErr=" + at(st, 25)
                         + " stErr=" + at(st, 26) + " reErr=" + at(st, 27)
-                        + " lost=" + at(st, 28) + " lastSt=" + at(st, 29))));
+                        + " lost=" + at(st, 28) + " lastSt=" + at(st, 29)
+                        + " reErrno=" + at(st, 30))));
             }
             if (n <= 0) {
                 SystemClock.sleep(2);

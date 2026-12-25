@@ -138,20 +138,10 @@ public class MainActivity extends Activity {
         videoHost = findViewById(R.id.videoHost);
         bootAt = SystemClock.elapsedRealtime();
         rotateArc = findViewById(R.id.rotateArc);
-        currentRotation = Prefs.getInt(this, Prefs.ROTATION, 0);
+        /* 旋转不跨进程保留：每次启动都从 0° 开始 */
+        currentRotation = 0;
         rotateArc.setDegrees(currentRotation);
-        rotateArc.setListener((deg, commit) -> {
-            currentRotation = deg;
-            if (renderer != null) {
-                renderer.setRotation(deg);
-            }
-            if (surface != null) {
-                surface.requestRender();      /* 拖动过程中就直接转画面 */
-            }
-            if (commit) {
-                Prefs.setInt(this, Prefs.ROTATION, deg);
-            }
-        });
+        rotateArc.setListener((deg, commit) -> setRotationDegrees(deg));
         emptyState = findViewById(R.id.emptyState);
         capsuleBar = findViewById(R.id.capsuleBar);
         stats = findViewById(R.id.stats);
@@ -159,7 +149,7 @@ public class MainActivity extends Activity {
         statLine2 = findViewById(R.id.statLine2);
 
         renderer = new YuvRenderer();
-        renderer.setRotation(Prefs.getInt(this, Prefs.ROTATION, 0));
+        renderer.setRotation(currentRotation);
         applyMirror(null);
         surface = new GLSurfaceView(this);
         surface.setEGLContextClientVersion(2);
@@ -254,6 +244,38 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 统一设置画面旋转角度（只在本进程内有效，不写盘） */
+    private void setRotationDegrees(int deg) {
+        currentRotation = ((deg % 360) + 360) % 360;
+        if (rotateArc != null) {
+            rotateArc.setDegrees(currentRotation);
+        }
+        if (renderer != null) {
+            renderer.setRotation(currentRotation);
+        }
+        if (surface != null) {
+            surface.requestRender();
+        }
+    }
+
+    /** 采集卡（批量传输）不做旋转：按钮置灰不可点、控制条收起、角度归零 */
+    private void updateRotateAvailability(DeviceScanner.Dev dev) {
+        boolean hdmi = dev != null && !dev.isIso();
+        View btn = findViewById(R.id.capRotate);
+        if (btn != null) {
+            btn.setEnabled(!hdmi);
+            btn.setAlpha(hdmi ? 0.35f : 1f);
+        }
+        if (hdmi) {
+            if (currentRotation != 0) {
+                setRotationDegrees(0);
+            }
+            if (rotateArc != null && rotateArc.getVisibility() == View.VISIBLE) {
+                toggleRotateArc();
+            }
+        }
+    }
+
     /** 第三枚：展开/收起旋转控制条 */
     private void toggleRotateArc() {
         if (rotateArc == null) {
@@ -261,7 +283,7 @@ public class MainActivity extends Activity {
         }
         boolean show = rotateArc.getVisibility() != View.VISIBLE;
         if (show) {
-            rotateArc.setDegrees(Prefs.getInt(this, Prefs.ROTATION, 0));
+            rotateArc.setDegrees(currentRotation);
             rotateArc.setVisibility(View.VISIBLE);
             rotateArc.setAlpha(0f);
             rotateArc.setTranslationY(dpLocal(12));
@@ -393,6 +415,7 @@ public class MainActivity extends Activity {
             startIfReady(dev);
         }
         applyOrientation(dev);
+        updateRotateAvailability(dev);
         layoutCapsules(getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE);
     }
 
@@ -442,7 +465,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startSession(DeviceScanner.Dev dev) {
+    private synchronized void startSession(DeviceScanner.Dev dev) {
         if (session != null) {
             return;
         }
@@ -527,7 +550,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void stopSession() {
+    private synchronized void stopSession() {
         if (recorder != null) {
             Recorder rec = recorder;
             recorder = null;
@@ -547,7 +570,6 @@ public class MainActivity extends Activity {
 
     private void applyViewPrefs() {
         if (renderer != null) {
-            currentRotation = Prefs.getInt(this, Prefs.ROTATION, 0);
             renderer.setRotation(currentRotation);
             applyMirror(currentDev);
         }
