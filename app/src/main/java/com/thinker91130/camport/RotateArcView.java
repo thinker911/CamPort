@@ -218,14 +218,18 @@ public class RotateArcView extends View {
     }
 
     private void apply(float x, float y) {
+        /* atan2 的值域是 -180..180：上半平面 (ang >= 0) 直接线性映射到 0..270；
+           手指滑到基线以下（ang < 0）时不能一律 clamp 成 0——那会把左端 0° 顶成 270°。
+           下半平面是弧面的缺口，按左右端点就近吸附：在圆心左边就是 0°，右边就是 270°。 */
         double ang = Math.toDegrees(Math.atan2(cy - y, x - cx));
-        if (ang < 0) {
-            ang = 0;
+        float deg;
+        if (ang >= 0) {
+            double a = ang > 180 ? 180 : ang;
+            deg = (float) ((180.0 - a) / 180.0 * SPAN);
+        } else {
+            deg = (x >= cx) ? SPAN : 0f;
         }
-        if (ang > 180) {
-            ang = 180;
-        }
-        applyValue((180f - (float) ang) / 180f * SPAN);
+        applyValue(deg);
     }
 
     private void applyValue(float deg) {
