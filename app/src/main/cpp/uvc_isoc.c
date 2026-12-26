@@ -776,18 +776,17 @@ static void free_urbs(uvc_t *c) {
     if (c->urbs == NULL && c->buffers == NULL) {
         return;
     }
-    int hasSubmitted = 0;
     for (int i = 0; i < c->numUrbs; i++) {
         struct usbdevfs_urb *u = c->urbs != NULL ? c->urbs[i] : NULL;
-        if (u != NULL && ioctl(c->fd, USBDEVFS_DISCARDURB, u) == 0) {
-            hasSubmitted = 1;
+        if (u != NULL) {
+            ioctl(c->fd, USBDEVFS_DISCARDURB, u);
         }
     }
-    if (hasSubmitted) {
-        struct usbdevfs_urb *u = NULL;
-        while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
-            /* 排空已取消的 URB */
-        }
+    /* 无论 DISCARD 是否成功，都要排空已完成/已取消队列中的 URB，
+       否则可能在内核仍持有 buffer 时释放用户态缓冲区。 */
+    struct usbdevfs_urb *u = NULL;
+    while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
+        /* 排空 */
     }
     for (int i = 0; i < c->numUrbs; i++) {
         if (c->urbs != NULL) {
