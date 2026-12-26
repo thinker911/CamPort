@@ -208,11 +208,10 @@ public final class UvcSession {
                 interval, frameSize, probePayload);
         state = negotiated ? "probe/commit 已提交" : "probe 被拒，仍尝试开流";
 
-        if (connection.setInterface(streamIf)) {
-            Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " ok");
-        } else {
-            Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
+        if (!connection.setInterface(streamIf)) {
+            throw fail("setInterface alt=" + streamIf.getAlternateSetting() + " 失败，停止启动取流");
         }
+        Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " ok");
 
         int urbs = bulk ? 24 : 32;
         int packets = bulk ? 0 : 16;

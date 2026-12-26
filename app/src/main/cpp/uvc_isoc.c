@@ -773,23 +773,31 @@ static void *uvc_thread(void *arg) {
 }
 
 static void free_urbs(uvc_t *c) {
-    if (c->urbs == NULL) {
+    if (c->urbs == NULL && c->buffers == NULL) {
         return;
     }
+    int hasSubmitted = 0;
     for (int i = 0; i < c->numUrbs; i++) {
-        if (c->urbs[i] != NULL) {
-            ioctl(c->fd, USBDEVFS_DISCARDURB, c->urbs[i]);
+        struct usbdevfs_urb *u = c->urbs != NULL ? c->urbs[i] : NULL;
+        if (u != NULL && ioctl(c->fd, USBDEVFS_DISCARDURB, u) == 0) {
+            hasSubmitted = 1;
         }
     }
-    struct usbdevfs_urb *u = NULL;
-    while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
-        /* 排空 */
+    if (hasSubmitted) {
+        struct usbdevfs_urb *u = NULL;
+        while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
+            /* 排空已取消的 URB */
+        }
     }
     for (int i = 0; i < c->numUrbs; i++) {
-        free(c->urbs[i]);
-        free(c->buffers[i]);
-        c->urbs[i] = NULL;
-        c->buffers[i] = NULL;
+        if (c->urbs != NULL) {
+            free(c->urbs[i]);
+            c->urbs[i] = NULL;
+        }
+        if (c->buffers != NULL) {
+            free(c->buffers[i]);
+            c->buffers[i] = NULL;
+        }
     }
 }
 
@@ -859,6 +867,13 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
              packets, numUrbs, submitted, c->submitErrno,
              c->submitErrno ? strerror(c->submitErrno) : "-");
     }
+    /* 部分提交不能算成功：否则队列深度低于所选档位，且不会触发下一档退让。
+       由调用方统一 DISCARD/REAP 已提交的 URB，再尝试更保守的完整档位。 */
+    if (submitted != numUrbs) {
+        LOGE("partial URB queue rejected: submitted=%d requested=%d",
+             submitted, numUrbs);
+        return 0;
+    }
     return submitted;
 }
 
@@ -899,6 +914,7 @@ Java_com_thinker91130_camport_UvcIsoc_start0(JNIEnv *env, jclass clz,
         g_ctx = NULL;
         release_ctx(old);
     }
+    g_lastError[0] = '\0';
     if (fd < 0 || maxPacket <= 0 || frameCap <= 0) {
         return -2;
     }
