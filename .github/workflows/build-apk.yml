@@ -3,7 +3,7 @@ name: Build CamPort APK
 on:
   push:
     branches:
-      - fix/v0.3.33-isoc-smooth-statusbar
+      - release/v0.3.40
   workflow_dispatch:
 
 permissions:
@@ -35,8 +35,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CamPort-v0.3.39-debug
+          name: CamPort-v0.3.40-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
-
