@@ -12,8 +12,8 @@ android {
         applicationId = "com.thinker91130.camport"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "0.3.33"
+        versionCode = 43
+        versionName = "0.3.39"
     }
 
     signingConfigs {
