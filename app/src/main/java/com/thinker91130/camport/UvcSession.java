@@ -450,7 +450,11 @@ public final class UvcSession {
                         : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " eof=" + at(st, 15)
                         + " fidTog=" + at(st, 16) + " short=" + at(st, 17)
                         + " shortAvg=" + at(st, 18) + " pktErrX=" + at(st, 19)
-                        + " pktErrO=" + at(st, 20))));
+                        + " pktErrO=" + at(st, 20)
+                        + " ring=" + at(st, 22) + "x" + at(st, 23) + "p"
+                        + " subErr=" + at(st, 24) + " resub=" + at(st, 27)
+                        + " park=" + at(st, 28) + " gap=" + at(st, 31)
+                        + " pad=" + at(st, 32))));
             }
             if (n <= 0) {
                 SystemClock.sleep(2);

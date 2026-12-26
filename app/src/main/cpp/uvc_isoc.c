@@ -78,6 +78,15 @@ typedef struct {
     long long shortSum; /* 这些帧一共缺了多少字节 */
     int pktErrExdev;
     int pktErrOther;
+    /* --- 0.3.47：环自愈 + 帧容错（等时专用，批量路径行为保持原样） --- */
+    unsigned char *parked;   /* 1 = 该 URB 已分配但当前不在环里（提交失败过） */
+    int parkedCount;         /* 不在环里的 URB 数 */
+    int urbsReal;            /* 当前真正在环里的 URB 数（诊断） */
+    int submitErrno;         /* 最近一次提交失败的 errno */
+    int errResubmit;         /* 提交/补投失败次数 */
+    int gapFill;             /* 因 iso 包报错补零的字节数 */
+    int padFrames;           /* 帧尾不满、补黑后照样发布的帧数 */
+    long long padBytes;
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -157,8 +166,18 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
         c->eofSeen++;
         if (c->pendingLen == c->frameCap) {
             publish_frame(c);
+        } else if (!c->bulk && c->pendingLen > 0
+                   && (long long) c->pendingLen * 3 >= (long long) c->frameCap * 2) {
+            /* 0.3.47：帧内丢包让帧尾凑不满时不再整帧扔掉，缺口补黑照常发布。
+               数据是行主序的，缺的都在帧尾，观感上是底部一条黑边，而不是整屏卡住。 */
+            int miss = c->frameCap - c->pendingLen;
+            memset(c->pending + c->pendingLen, 0, (size_t) miss);
+            c->pendingLen = c->frameCap;
+            c->padFrames++;
+            c->padBytes += miss;
+            publish_frame(c);
         } else if (c->pendingLen > 0) {
-            /* 字节数不对说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
+            /* 字节数差太多说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
             c->shortCnt++;
             c->shortSum += (long long) (c->frameCap - c->pendingLen);
             c->drops++;
@@ -518,62 +537,155 @@ static void reset_urb(uvc_t *c, struct usbdevfs_urb *u) {
     }
 }
 
+/* 0.3.47：iso 包报错（数据其实丢了）时按一个包的长度补零，
+   保证后面的行不会整体上移 —— 只在帧中间补，帧首的错包补了反而会错位 */
+static void feed_gap(uvc_t *c, int len) {
+    if (c->bulk || !c->aligned || len <= 0) {
+        return;
+    }
+    if (c->pendingLen <= 0 || c->pendingLen >= c->frameCap) {
+        return;
+    }
+    int room = c->frameCap - c->pendingLen;
+    int n = len < room ? len : room;
+    memset(c->pending + c->pendingLen, 0, (size_t) n);
+    c->pendingLen += n;
+    c->gapFill += n;
+}
+
+/* 找到这只 URB 在环里的下标（补投时要标记它是否已回到环里） */
+static int urb_index(uvc_t *c, struct usbdevfs_urb *u) {
+    if (c->urbs == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < c->numUrbs; i++) {
+        if (c->urbs[i] == u) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 投一只 URB：失败就挂成 parked（不再丢 URB，等会儿再补） */
+static int submit_one(uvc_t *c, struct usbdevfs_urb *u, int idx) {
+    reset_urb(c, u);
+    if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
+        c->submitErrno = errno;
+        c->errResubmit++;
+        if (c->parked != NULL && idx >= 0 && !c->parked[idx]) {
+            c->parked[idx] = 1;
+            c->parkedCount++;
+        }
+        return -1;
+    }
+    if (c->parked != NULL && idx >= 0 && c->parked[idx]) {
+        c->parked[idx] = 0;
+        c->parkedCount--;
+    }
+    return 0;
+}
+
+/* 把 parked 的 URB 全部补回环里；一遇到 ENOMEM 就停手，下一轮再试。
+   0.3.23 原来是「提交失败 → errors++ → URB 永久丢失」，环只会越跑越小。 */
+static int refill_ring(uvc_t *c) {
+    int ok = 0;
+    if (c->parked == NULL) {
+        return 0;
+    }
+    for (int i = 0; i < c->numUrbs; i++) {
+        if (!c->parked[i]) {
+            continue;
+        }
+        if (c->urbs[i] == NULL) {
+            continue;
+        }
+        if (submit_one(c, c->urbs[i], i) == 0) {
+            ok++;
+        } else {
+            usleep(200);
+            break;
+        }
+    }
+    c->urbsReal = c->numUrbs - c->parkedCount;
+    return ok;
+}
+
 static void *uvc_thread(void *arg) {
     uvc_t *c = (uvc_t *) arg;
+    /* 批量线路保持 1ms 空闲节拍（行为与 0.3.23 一致）；等时降到 200µs，
+       因为每只 URB 只覆盖 2ms 的流，1ms 的空闲等待就吃掉半个环的时间轴 */
+    const int idleUs = c->bulk ? 1000 : 200;
     while (c->running) {
-        struct usbdevfs_urb *u = NULL;
-        int r = ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u);
-        if (r < 0) {
-            if (errno == EAGAIN) {
+        int progress = 0;
+        /* 一次醒来连续回收多只，避免「收一只、投一只、再睡 1ms」的低效节奏 */
+        for (int burst = 0; burst < 32 && c->running; burst++) {
+            struct usbdevfs_urb *u = NULL;
+            if (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) < 0) {
+                if (errno == EAGAIN) {
+                    break;
+                }
+                c->errors++;
                 usleep(1000);
-                continue;
+                break;
             }
-            c->errors++;
-            usleep(2000);
-            continue;
-        }
-        if (u == NULL) {
-            continue;
-        }
-        if (u->status != 0) {
-            c->errors++;
-        } else if (u->type == USBDEVFS_URB_TYPE_ISO) {
-            for (int i = 0; i < u->number_of_packets; i++) {
-                if (u->iso_frame_desc[i].status != 0) {
-                    c->pktErr++;
-                    if (u->iso_frame_desc[i].status == -EXDEV) {
-                        c->pktErrExdev++;
-                    } else {
-                        c->pktErrOther++;
+            if (u == NULL) {
+                break;
+            }
+            progress = 1;
+            int idx = urb_index(c, u);
+            if (u->status != 0) {
+                c->errors++;
+            } else if (u->type == USBDEVFS_URB_TYPE_ISO) {
+                for (int i = 0; i < u->number_of_packets; i++) {
+                    if (u->iso_frame_desc[i].status != 0) {
+                        c->pktErr++;
+                        if (u->iso_frame_desc[i].status == -EXDEV) {
+                            c->pktErrExdev++;
+                        } else {
+                            c->pktErrOther++;
+                        }
+                        feed_gap(c, c->maxPacket);
+                        continue;
                     }
-                    continue;
+                    int actual = (int) u->iso_frame_desc[i].actual_length;
+                    if (actual <= 0) {
+                        c->isoZero++;
+                        continue;
+                    }
+                    c->isoPkts++;
+                    /* Android 的 usbdevfs_iso_packet_desc 没有 offset 字段，按等长包推算 */
+                    int offset = i * c->maxPacket;
+                    if (offset + actual > (int) u->buffer_length) {
+                        continue;
+                    }
+                    feed(c, u->buffer + offset, actual);
                 }
-                int actual = (int) u->iso_frame_desc[i].actual_length;
-                if (actual <= 0) {
-                    c->isoZero++;
-                    continue;
+            } else if (u->actual_length > 0) {
+                int actual = (int) u->actual_length;
+                c->xferCount++;
+                c->xferSum += actual;
+                if (actual > c->xferMax) {
+                    c->xferMax = actual;
                 }
-                c->isoPkts++;
-                /* Android 的 usbdevfs_iso_packet_desc 没有 offset 字段，按等长包推算 */
-                int offset = i * c->maxPacket;
-                if (offset + actual > (int) u->buffer_length) {
-                    continue;
-                }
-                feed(c, u->buffer + offset, actual);
+                feed_bulk_transfer(c, u->buffer, actual);
             }
-        } else if (u->actual_length > 0) {
-            int actual = (int) u->actual_length;
-            c->xferCount++;
-            c->xferSum += actual;
-            if (actual > c->xferMax) {
-                c->xferMax = actual;
+            if (idx < 0) {
+                reset_urb(c, u);
+                if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
+                    c->errors++;
+                    usleep(1000);
+                }
+            } else if (submit_one(c, u, idx) < 0) {
+                usleep(200);
             }
-            feed_bulk_transfer(c, u->buffer, actual);
         }
-        reset_urb(c, u);
-        if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) < 0) {
-            c->errors++;
-            usleep(2000);
+        if (c->parkedCount > 0) {
+            refill_ring(c);
+        } else {
+            c->urbsReal = c->numUrbs;
+        }
+        if (!progress) {
+            usleep((useconds_t) idleUs);
         }
     }
     return NULL;
@@ -603,9 +715,11 @@ static void free_urbs(uvc_t *c) {
 static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
     c->packets = packets;
     c->numUrbs = numUrbs;
+    c->parkedCount = 0;
     c->urbs = (struct usbdevfs_urb **) calloc((size_t) numUrbs, sizeof(struct usbdevfs_urb *));
     c->buffers = (unsigned char **) calloc((size_t) numUrbs, sizeof(unsigned char *));
-    if (c->urbs == NULL || c->buffers == NULL) {
+    c->parked = (unsigned char *) calloc((size_t) numUrbs, sizeof(unsigned char));
+    if (c->urbs == NULL || c->buffers == NULL || c->parked == NULL) {
         return -1;
     }
 
@@ -648,12 +762,21 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         c->urbs[i] = u;
         c->buffers[i] = buf;
         if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) != 0) {
+            /* 0.3.47：投失败不再 break 丢 URB，先挂 parked 继续试后面的；
+               循环里 refill_ring 会一直补，环能自己长回来 */
             set_error("submit urb");
-            LOGE("submit urb %d (packets=%d) failed: %s", i, packets, strerror(errno));
-            break;
+            c->submitErrno = errno;
+            c->errResubmit++;
+            c->parked[i] = 1;
+            c->parkedCount++;
+            usleep(200);
+            continue;
         }
         submitted++;
     }
+    c->urbsReal = submitted;
+    LOGI("submit %d/%d urbs (packets=%d) parked=%d errno=%d",
+         submitted, numUrbs, packets, c->parkedCount, c->submitErrno);
     return submitted;
 }
 
@@ -669,6 +792,7 @@ static void release_ctx(uvc_t *c) {
     free_urbs(c);
     free(c->urbs);
     free(c->buffers);
+    free(c->parked);
     free(c->pending);
     free(c->stage);
     free(c->fbuf);
@@ -734,12 +858,14 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         }
     }
 
-    /* 带宽/内存不足时逐级退让：包数、URB 数逐级减半再试 */
+    /* 带宽不足时逐级退让。0.3.47 先试「包数更多、URB 更少」的组合：
+       实测 32×16 只能投进 16 只（约 32ms 的环），用 32 包/只可以在同样带宽下
+       把补投次数减半；投不进的 URB 挂 parked，由取流线程持续补回。 */
     int attempts = 0;
     int submitted = 0;
-    int packetsTry[4] = {packets, packets / 2, 2, 1};
-    int urbsTry[4] = {numUrbs, numUrbs / 2, 4, 2};
-    for (int i = 0; i < 4 && submitted <= 0; i++) {
+    int packetsTry[5] = {packets * 2, packets, packets, packets / 2, 2};
+    int urbsTry[5] = {16, numUrbs, numUrbs / 2, numUrbs / 2, 4};
+    for (int i = 0; i < 5 && submitted <= 0; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
         int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
         attempts++;
@@ -748,6 +874,8 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
             free_urbs(c);
             free(c->urbs);
             free(c->buffers);
+            free(c->parked);
+            c->parked = NULL;
             c->urbs = NULL;
             c->buffers = NULL;
         }
@@ -795,7 +923,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[22] = {0};
+    jint values[34] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -832,9 +960,17 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[19] = g_ctx->pktErrExdev;
         values[20] = g_ctx->pktErrOther;
         values[21] = g_ctx->eofTail;
+        /* 0.3.47 环自愈 / 帧容错体检 */
+        values[22] = g_ctx->urbsReal;
+        values[23] = g_ctx->packets;
+        values[24] = g_ctx->submitErrno;
+        values[27] = g_ctx->errResubmit;
+        values[28] = g_ctx->parkedCount;
+        values[31] = g_ctx->gapFill;
+        values[32] = g_ctx->padFrames;
     }
-    jintArray arr = (*env)->NewIntArray(env, 22);
-    (*env)->SetIntArrayRegion(env, arr, 0, 22, values);
+    jintArray arr = (*env)->NewIntArray(env, 34);
+    (*env)->SetIntArrayRegion(env, arr, 0, 34, values);
     return arr;
 }
 
