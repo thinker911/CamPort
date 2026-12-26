@@ -6,3 +6,5 @@ keystore.properties
 *.keystore
 *.iml
 .idea/
+app/.cxx/
+dist/

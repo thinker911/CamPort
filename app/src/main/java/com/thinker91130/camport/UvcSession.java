@@ -433,6 +433,13 @@ public final class UvcSession {
             if (now - lastDiag >= 1000) {
                 lastDiag = now;
                 int[] st = UvcIsoc.stats();
+                /* 只把统计交给诊断报告用，不参与取流逻辑 */
+                Diag.nativeStats = st;
+                try {
+                    String err = UvcIsoc.lastError();
+                    Diag.nativeError = err == null || err.isEmpty() ? "—" : err;
+                } catch (Throwable ignored) {
+                }
                 Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
                         + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
                         + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)

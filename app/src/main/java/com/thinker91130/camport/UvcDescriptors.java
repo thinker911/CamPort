@@ -99,6 +99,29 @@ public final class UvcDescriptors {
         }
     }
 
+    /** 读设备描述符里的 bcdUSB（版本号），失败返回 0。用于判断设备是全速/高速/超速。 */
+    public static int readBcdUSB(UsbManager manager, UsbDevice device) {
+        UsbDeviceConnection conn = null;
+        try {
+            conn = manager.openDevice(device);
+            if (conn == null) {
+                return 0;
+            }
+            byte[] d = new byte[18];
+            int n = conn.controlTransfer(0x80, 0x06, 0x0100, 0, d, d.length, 1000);
+            if (n < 3) {
+                return 0;
+            }
+            return (d[2] & 0xFF) | ((d[3] & 0xFF) << 8);
+        } catch (Throwable t) {
+            return 0;
+        } finally {
+            if (conn != null) {
+                conn.close();
+            }
+        }
+    }
+
     /** 复用已经打开的连接读配置描述符，避免在开流时再开一个 handle 抢设备 */
     public static byte[] readConfig(UsbDeviceConnection conn) {
         try {

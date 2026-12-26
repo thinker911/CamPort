@@ -504,11 +504,16 @@ public class MainActivity extends Activity {
             emptyState.setVisibility(View.GONE);
             if (session != null) {
                 hint(session.state());
+                /* 只给诊断报告留快照，不影响取流 */
+                Diag.snapshotSession(true, dev.label, kindLabel(dev), session.width(),
+                        session.height(), session.state(), startAttempts);
             }
         } catch (UvcSession.Failure failure) {
             String reason = failure.getMessage();
             stopSession();
             startAttempts++;
+            Diag.snapshotSession(false, dev.label, kindLabel(dev), 0, 0,
+                    reason == null ? "开流失败" : reason, startAttempts);
             if (startAttempts <= 2) {
                 /* 上一进程可能还没把接口放干净，退避后再试一次 */
                 statLine1.setText("正在重连…");
@@ -543,6 +548,13 @@ public class MainActivity extends Activity {
             session = null;
         }
         sessionDevice = null;
+        Diag.snapshotSession(false, "—", "—", 0, 0, "已停止", startAttempts);
+    }
+
+    /** 诊断报告里的设备类型标签 */
+    private String kindLabel(DeviceScanner.Dev dev) {
+        return dev == null ? "—"
+                : (dev.kind == DeviceScanner.Kind.CAPTURE ? "采集卡（横屏）" : "摄像头（竖屏）");
     }
 
     private void applyViewPrefs() {

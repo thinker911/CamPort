@@ -7,13 +7,20 @@ plugins {
 android {
     namespace = "com.thinker91130.camport"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.thinker91130.camport"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.3.23"
+        /* 0.3.23 原样重发：等时取流逻辑回到 v0.3.23 的实现，包号继续往上排，
+           保证能覆盖安装到 0.3.45 之前的任何一版 */
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+        versionCode = 50
+        versionName = "0.3.46"
     }
 
     signingConfigs {
@@ -37,6 +44,15 @@ android {
         }
     }
 
+    /* v0.3.23 当年是把 .so 直接放进 jniLibs 的（已经在 0.3.24 之后改成从 C 源码现编）。
+       这里改成用 CMake 从同一份 0.3.23 的 uvc_isoc.c 现编，避免用到的 .so 与源码不一致。 */
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -46,3 +62,4 @@ android {
         buildConfig = true
     }
 }
+
