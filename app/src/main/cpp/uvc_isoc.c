@@ -153,25 +153,27 @@ static void push_bytes(uvc_t *c, const unsigned char *p, int n) {
 
 /* 一个 payload（已剥头）到达：负责 FID 换帧检测与 EOF 收尾 */
 static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid, int eof) {
-    if (!c->aligned) {
-        /* 起点未对齐：只等某个 payload 的 EOF 出现，之后从帧首开始收 */
-        if (eof) {
-            c->aligned = 1;
-            c->hasFid = 1;
-            c->lastFid = fid;
-            c->pendingLen = 0;
+    /* FID 翻转表示新帧开始。上一帧收满就发布；未收满则丢弃残帧并重新对齐。
+       部分 UVC 内窥镜在运行中不会稳定置 EOF 位，不能把 EOF 作为唯一帧边界。 */
+    if (c->hasFid && fid != c->lastFid) {
+        if (c->pendingLen == c->frameCap) {
+            publish_frame(c);
+        } else if (c->pendingLen > 0) {
+            c->fidTog++;
+            c->shortCnt++;
+            c->shortSum += (long long) (c->frameCap - c->pendingLen);
+            c->drops++;
         }
-        return;
-    }
-
-    if (c->hasFid && fid != c->lastFid && c->pendingLen > 0) {
-        /* FID 变了但上一帧没收满：残帧丢弃 */
-        c->fidTog++;
-        c->drops++;
         c->pendingLen = 0;
+        c->aligned = 1;
     }
     c->hasFid = 1;
     c->lastFid = fid;
+
+    if (!c->aligned) {
+        c->aligned = 1;
+        c->pendingLen = 0;
+    }
 
     push_bytes(c, data, len);
 
@@ -180,14 +182,11 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
         if (c->pendingLen == c->frameCap) {
             publish_frame(c);
         } else if (c->pendingLen > 0) {
-            /* 字节数不对说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
             c->shortCnt++;
             c->shortSum += (long long) (c->frameCap - c->pendingLen);
             c->drops++;
             c->pendingLen = 0;
         }
-    } else if (!c->strictEof && c->pendingLen >= c->frameCap) {
-        publish_frame(c);
     }
 }
 
@@ -916,9 +915,9 @@ Java_com_thinker91130_camport_UvcIsoc_start0(JNIEnv *env, jclass clz,
     c->frameCap = frameCap;
     c->bulk = bulk ? 1 : 0;
     c->bulkPayload = bulkPayload;
-    /* 等时靠启动时等一个 EOF 对齐；批量也走同一规则（用 payload 的 EOF 位定帧边界） */
-    c->aligned = 0;
-    c->strictEof = c->bulk ? 0 : 1;
+    /* 从第一包开始累计；等时帧边界同时参考固定帧长与 FID，不依赖设备必须发送 EOF。 */
+    c->aligned = 1;
+    c->strictEof = 0;
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
     if (c->pending == NULL || c->ready == NULL) {
