@@ -6,3 +6,6 @@ keystore.properties
 *.keystore
 *.iml
 .idea/
+
+# Native build intermediates
+.cxx/

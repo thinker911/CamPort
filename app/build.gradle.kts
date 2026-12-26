@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "com.thinker91130.camport"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
     ndkVersion = "27.0.12077973"
 
     defaultConfig {
@@ -16,8 +17,8 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
-        versionCode = 45
-        versionName = "0.3.41"
+        versionCode = 46
+        versionName = "0.3.42"
     }
 
     signingConfigs {

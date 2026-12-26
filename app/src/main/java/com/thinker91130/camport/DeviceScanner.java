@@ -8,7 +8,6 @@ import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
-import android.os.Build;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -133,11 +132,15 @@ public final class DeviceScanner {
         StringBuilder sb = new StringBuilder();
         sb.append("CamPort 诊断报告\n");
         sb.append("时间 ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())).append('\n');
-        sb.append("机型 ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-                .append("   Android ").append(Build.VERSION.RELEASE)
-                .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n\n");
+        sb.append("版本 ").append(BuildConfig.VERSION_NAME)
+                .append(" (versionCode ").append(BuildConfig.VERSION_CODE)
+                .append(")  包名 ").append(ctx.getPackageName()).append('\n');
+        sb.append(Diag.runtimeReport(ctx)).append('\n');
 
-        sb.append("==== 一、Camera2 相机 ====\n");
+        sb.append("==== 一、偏好设置 ====\n");
+        sb.append(Diag.prefsReport(ctx)).append('\n');
+
+        sb.append("==== 二、Camera2 相机 ====\n");
         CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
         try {
             String[] ids = cm.getCameraIdList();
@@ -151,7 +154,7 @@ public final class DeviceScanner {
             sb.append("读取失败 ").append(t).append('\n');
         }
 
-        sb.append("\n==== 二、USB 设备 ====\n");
+        sb.append("\n==== 三、USB 设备 ====\n");
         UsbManager um = (UsbManager) ctx.getSystemService(Context.USB_SERVICE);
         if (um == null || um.getDeviceList().isEmpty()) {
             sb.append("未发现设备\n");
@@ -187,10 +190,15 @@ public final class DeviceScanner {
                                 .append(dev.isIso() ? " 等时传输" : " 批量传输").append('\n');
                     }
                     if (um.hasPermission(device)) {
-                        UvcDescriptors.Info uvc = UvcDescriptors.parse(
-                                UvcDescriptors.readConfig(um, device));
+                        byte[] raw = UvcDescriptors.readConfig(um, device);
+                        UvcDescriptors.Info uvc = UvcDescriptors.parse(raw);
                         sb.append("  UVC 描述符:\n");
                         for (String line : UvcDescriptors.report(uvc).split("\n")) {
+                            sb.append("    ").append(line).append('\n');
+                        }
+                        sb.append("  原始描述符 hex (").append(raw == null ? 0 : raw.length)
+                                .append(" 字节):\n");
+                        for (String line : hexDump(raw).split("\n")) {
                             sb.append("    ").append(line).append('\n');
                         }
                     } else {
@@ -203,11 +211,15 @@ public final class DeviceScanner {
             }
         }
 
+        sb.append("\n==== 四、会话状态 ====\n");
+        sb.append(Diag.sessionReport()).append('\n');
+
         String session = Diag.read(ctx);
         if (session != null) {
-            sb.append("==== 三、采集日志 ====\n");
+            sb.append("==== 五、采集日志 ====\n");
             String[] lines = session.split("\n");
-            int from = Math.max(0, lines.length - 40);
+            sb.append("（共 ").append(lines.length).append(" 行，附最近 200 行）\n");
+            int from = Math.max(0, lines.length - 200);
             for (int k = from; k < lines.length; k++) {
                 sb.append(lines[k]).append('\n');
             }
@@ -216,17 +228,38 @@ public final class DeviceScanner {
 
         String crash = CrashLog.read(ctx);
         if (crash != null) {
-            sb.append("==== 四、上次崩溃 ====\n");
+            sb.append("==== 六、上次崩溃 ====\n");
             int n = 0;
             for (String line : crash.split("\n")) {
-                if (n++ >= 12) {
+                if (n++ >= 40) {
+                    sb.append("    …（栈已截断，完整见私有目录 ").append(CrashLog.class.getSimpleName()).append("）\n");
                     break;
                 }
                 sb.append(line).append('\n');
             }
         }
-        sb.append("==== 五、显示 ====\n");
+        sb.append("==== 七、显示 ====\n");
         sb.append(Diag.display()).append('\n');
+        return sb.toString();
+    }
+
+    private static String hexDump(byte[] data) {
+        if (data == null || data.length == 0) {
+            return "（读取失败）";
+        }
+        int limit = Math.min(data.length, 256);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < limit; i++) {
+            sb.append(String.format(Locale.US, "%02X", data[i]));
+            if ((i & 15) == 15) {
+                sb.append('\n');
+            } else {
+                sb.append(' ');
+            }
+        }
+        if (data.length > limit) {
+            sb.append("… 共 ").append(data.length).append(" 字节");
+        }
         return sb.toString();
     }
 

@@ -1,6 +1,11 @@
 package com.thinker91130.camport;
 
+import android.Manifest;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Process;
+import android.os.SystemClock;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -9,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.Map;
 
 /** 采集过程日志：写到应用私有目录，导出诊断时一起带上，方便没有 adb 时定位问题。 */
 public final class Diag {
@@ -28,7 +34,33 @@ public final class Diag {
     /** 上报尺寸与数据长度对不上的丢帧数 */
     public static volatile long sizeBad;
 
+    /* 会话快照：开流成功/失败/停止时由 MainActivity 写进来，导出报告时附上 */
+    public static volatile boolean sessionActive;
+    public static volatile String sessionLabel = "—";
+    public static volatile String sessionKind = "—";
+    public static volatile int sessionW;
+    public static volatile int sessionH;
+    public static volatile String sessionState = "—";
+    public static volatile long sessionSince;
+    public static volatile int sessionAttempts;
+
+    /* native 最近一次统计与错误，由取流线程每秒刷新 */
+    public static volatile int[] nativeStats;
+    public static volatile String nativeError = "—";
+
     private Diag() {
+    }
+
+    public static void snapshotSession(boolean active, String label, String kind, int w, int h,
+                                       String state, int attempts) {
+        sessionActive = active;
+        sessionLabel = label == null ? "—" : label;
+        sessionKind = kind == null ? "—" : kind;
+        sessionW = w;
+        sessionH = h;
+        sessionState = state == null ? "—" : state;
+        sessionAttempts = attempts;
+        sessionSince = active ? SystemClock.elapsedRealtime() : 0;
     }
 
     public static String display() {
@@ -45,6 +77,82 @@ public final class Diag {
                 + "  上下镜像 " + (flipV ? "开" : "关")
                 + "\n比例 " + aspect + "  已绘帧 " + frameCount
                 + (sizeBad > 0 ? "  尺寸不符丢帧 " + sizeBad : "");
+    }
+
+    /** 会话状态一行：在跑/未开流 + 设备、分辨率、状态、已持续时长、重试次数、native 统计。 */
+    public static String sessionReport() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("会话 ").append(sessionActive ? "进行中" : "未开流").append('\n');
+        sb.append("设备 ").append(sessionLabel).append("  判定 ").append(sessionKind).append('\n');
+        sb.append("分辨率 ").append(sessionW).append("x").append(sessionH)
+                .append("  状态 ").append(sessionState)
+                .append("  重试 ").append(sessionAttempts);
+        if (sessionActive && sessionSince > 0) {
+            sb.append("  已持续 ").append((SystemClock.elapsedRealtime() - sessionSince) / 1000)
+                    .append("s");
+        }
+        sb.append('\n');
+        if (nativeStats != null) {
+            sb.append("native 帧数=").append(nativeStats.length > 0 ? nativeStats[0] : -1)
+                    .append(" 错误=").append(nativeStats.length > 1 ? nativeStats[1] : -1)
+                    .append(" 丢帧=").append(nativeStats.length > 2 ? nativeStats[2] : -1)
+                    .append('\n');
+        }
+        sb.append("native 最近错误 ").append(nativeError);
+        return sb.toString();
+    }
+
+    /** 偏好快照：把 SharedPreferences 里的键值全列出来，复现问题时知道当前配置。 */
+    public static String prefsReport(Context ctx) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Map<String, ?> all = ctx.getSharedPreferences("camport",
+                    Context.MODE_PRIVATE).getAll();
+            if (all.isEmpty()) {
+                return "（无保存的偏好）";
+            }
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                sb.append("  ").append(e.getKey()).append(" = ").append(e.getValue()).append('\n');
+            }
+        } catch (Throwable t) {
+            sb.append("读取失败 ").append(t);
+        }
+        return sb.toString();
+    }
+
+    /** 运行时环境：进程、内存、磁盘、线程、ABI、权限等，用于区分“设备问题”还是“App 状态问题”。 */
+    public static String runtimeReport(Context ctx) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append("进程 pid=").append(Process.myPid())
+                    .append("  存活 ").append(SystemClock.elapsedRealtime() / 1000).append("s")
+                    .append("  线程数 ").append(Thread.activeCount()).append('\n');
+            Runtime rt = Runtime.getRuntime();
+            long maxMb = rt.maxMemory() / 1024 / 1024;
+            long usedMb = (rt.totalMemory() - rt.freeMemory()) / 1024 / 1024;
+            long freeMb = rt.freeMemory() / 1024 / 1024;
+            sb.append("内存 已用 ").append(usedMb).append("MB / 最大 ").append(maxMb)
+                    .append("MB  空闲 ").append(freeMb).append("MB").append('\n');
+            File dir = ctx.getExternalFilesDir(null);
+            if (dir != null) {
+                long freeKb = dir.getFreeSpace() / 1024;
+                sb.append("存储 可用 ").append(freeKb / 1024).append("MB  目录 ")
+                        .append(dir.getAbsolutePath()).append('\n');
+            }
+            String abi = Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0
+                    ? Build.SUPPORTED_ABIS[0] : "?";
+            sb.append("ABI ").append(abi)
+                    .append("  语言 ").append(Locale.getDefault().toLanguageTag())
+                    .append("  厂商 ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                    .append("  Android ").append(Build.VERSION.RELEASE)
+                    .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+            int cam = ctx.checkSelfPermission(Manifest.permission.CAMERA);
+            sb.append("CAMERA 权限 ").append(cam == PackageManager.PERMISSION_GRANTED
+                    ? "已授权" : "未授权");
+        } catch (Throwable t) {
+            sb.append("读取失败 ").append(t);
+        }
+        return sb.toString();
     }
 
     public static void log(Context ctx, String message) {

@@ -227,6 +227,7 @@ public final class UvcSession {
                 microFrames);
         if (started <= 0) {
             String err = safeLastError();
+            Diag.nativeError = err.isEmpty() ? "—" : err;
             if (!err.isEmpty()) {
                 Diag.log(context, "native err " + err);
             }
@@ -455,6 +456,11 @@ public final class UvcSession {
             if (now - lastDiag >= 1000) {
                 lastDiag = now;
                 int[] st = UvcIsoc.stats();
+                Diag.nativeStats = st;
+                try {
+                    Diag.nativeError = safeLastError();
+                } catch (Throwable ignored) {
+                }
                 Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
                         + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
                         + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)

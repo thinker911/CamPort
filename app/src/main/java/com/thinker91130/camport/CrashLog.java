@@ -8,6 +8,9 @@ import java.io.FileOutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /** 崩溃自记录：异常栈写入应用私有目录，下次启动可读出来附在诊断报告里。 */
 public final class CrashLog {
@@ -25,6 +28,10 @@ public final class CrashLog {
                 File dir = app.getExternalFilesDir(null);
                 if (dir != null) {
                     StringWriter sw = new StringWriter();
+                    String when = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+                            .format(new Date());
+                    sw.append("崩溃时间 ").append(when)
+                            .append("  线程 ").append(thread.getName()).append('\n');
                     throwable.printStackTrace(new PrintWriter(sw));
                     try (FileOutputStream fos = new FileOutputStream(new File(dir, FILE))) {
                         fos.write(sw.toString().getBytes(StandardCharsets.UTF_8));
