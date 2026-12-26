@@ -168,6 +168,11 @@ public final class DeviceScanner {
                     sb.append("  产品 ").append(safeOr(device.getProductName()))
                             .append(" | 厂商 ").append(safeOr(device.getManufacturerName()))
                             .append(" | 已授权 ").append(um.hasPermission(device) ? "是" : "否").append('\n');
+                    int bcd = UvcDescriptors.readBcdUSB(um, device);
+                    if (bcd != 0) {
+                        sb.append("  USB 版本 ").append((bcd >> 8) & 0xFF).append('.')
+                                .append(String.format(Locale.US, "%02d", bcd & 0xFF)).append('\n');
+                    }
                     for (int i = 0; i < device.getInterfaceCount(); i++) {
                         UsbInterface itf = device.getInterface(i);
                         sb.append("  接口 id=").append(itf.getId())
@@ -195,6 +200,15 @@ public final class DeviceScanner {
                         sb.append("  UVC 描述符:\n");
                         for (String line : UvcDescriptors.report(uvc).split("\n")) {
                             sb.append("    ").append(line).append('\n');
+                        }
+                        int epRaw = uvc.endpointMaxPacket;
+                        if (epRaw > 0) {
+                            int base = epRaw & 0x7FF;
+                            int mult = 1 + ((epRaw >> 11) & 3);
+                            sb.append("  端点解码 raw=").append(epRaw)
+                                    .append(" base=").append(base)
+                                    .append(" mult=").append(mult)
+                                    .append(" payload=").append(base * mult).append('\n');
                         }
                         sb.append("  原始描述符 hex (").append(raw == null ? 0 : raw.length)
                                 .append(" 字节):\n");
@@ -247,7 +261,7 @@ public final class DeviceScanner {
         if (data == null || data.length == 0) {
             return "（读取失败）";
         }
-        int limit = Math.min(data.length, 256);
+        int limit = data.length;
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < limit; i++) {
             sb.append(String.format(Locale.US, "%02X", data[i]));

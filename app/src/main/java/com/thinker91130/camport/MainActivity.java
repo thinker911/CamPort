@@ -63,6 +63,13 @@ public class MainActivity extends Activity {
     private int startAttempts;
     private int currentRotation = 0;
 
+    /** 下一次开流先做设备级复位（仅等时）；失败/停滞重开时置位 */
+    private boolean needReset;
+    /** 停滞自愈次数上限；有帧进来归零 */
+    private int recoverAttempts;
+    private Runnable pendingStartRetry;
+    private boolean foreground = true;
+
     /** 拍照：置位后由下一帧取走并落盘 */
     private volatile boolean photoWanted;
     private Recorder recorder;
@@ -209,6 +216,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        foreground = true;
         applyViewPrefs();
         applyStatusBarMode(currentDev);
         if (session != null && !streamSignature().equals(runningSignature)) {
@@ -227,6 +235,7 @@ public class MainActivity extends Activity {
         super.onPause();
         /* 只在真正销毁时断流：切到设置页或别的 App 再回来要保持画面 */
         if (isFinishing()) {
+            foreground = false;
             stopSession();
         }
     }
@@ -525,6 +534,7 @@ public class MainActivity extends Activity {
         session = new UvcSession(this, dev, new UvcSession.Listener() {
             @Override
             public void onFrame(byte[] data, int length, int width, int height) {
+                recoverAttempts = 0;   /* 有帧进来说明链路是活的，自愈计数归零 */
                 YuvRenderer r = renderer;
                 GLSurfaceView s = surface;
                 if (r == null || s == null) {
@@ -568,10 +578,17 @@ public class MainActivity extends Activity {
             public void onState(String message) {
                 runOnUiThread(() -> hint(message));
             }
+
+            @Override
+            public void onStall() {
+                runOnUiThread(MainActivity.this::recoverFromStall);
+            }
         });
 
+        session.setNeedReset(needReset);
         try {
             session.start();
+            needReset = false;
             startAttempts = 0;
             runningSignature = streamSignature();
             emptyState.setVisibility(View.GONE);
@@ -584,13 +601,14 @@ public class MainActivity extends Activity {
             String reason = failure.getMessage();
             stopSession();
             startAttempts++;
+            needReset = true;   /* 失败多半是端点状态不干净，下一轮先复位 */
             Diag.snapshotSession(false, dev.label, kindLabel(dev), 0, 0,
                     reason == null ? "开流失败" : reason, startAttempts);
             if (startAttempts <= 2) {
                 /* 上一进程可能还没把接口放干净，退避后再试一次 */
                 statLine1.setText("正在重连…");
                 statLine2.setText(reason == null ? "" : reason);
-                ui.postDelayed(this::refresh, 600L * startAttempts);
+                scheduleRefresh(600L * startAttempts);
                 return;
             }
             statLine1.setText("开流失败");
@@ -605,6 +623,10 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void stopSession() {
+        if (pendingStartRetry != null) {
+            ui.removeCallbacks(pendingStartRetry);
+            pendingStartRetry = null;
+        }
         if (recorder != null || recHolder != null) {
             Recorder rec = recorder != null ? recorder : recHolder;
             recorder = null;
@@ -628,6 +650,50 @@ public class MainActivity extends Activity {
         }
         sessionDevice = null;
         Diag.snapshotSession(false, "—", "—", 0, 0, "已停止", startAttempts);
+    }
+
+    /** 退避后复查；退避期间若已拔线、切后台或已有会话，不再抢接口 */
+    private void scheduleRefresh(long delay) {
+        if (pendingStartRetry != null) {
+            ui.removeCallbacks(pendingStartRetry);
+        }
+        pendingStartRetry = () -> {
+            pendingStartRetry = null;
+            if (foreground && session == null) {
+                refresh();
+            }
+        };
+        ui.postDelayed(pendingStartRetry, delay);
+    }
+
+    /**
+     * 开流成功但端点不出数据（热插拔后控制器没调度端点）：整段拆掉、复位设备、
+     * 退避后重开，最多 3 次；都拉不回来就明确提示拔插。bulk 采集卡不走这条看门狗。
+     */
+    private void recoverFromStall() {
+        if (session == null) {
+            return;
+        }
+        recoverAttempts++;
+        Diag.log(this, "recover start try=" + recoverAttempts);
+        if (recoverAttempts > 3) {
+            stopSession();
+            needReset = true;
+            statLine1.setText("设备未出流");
+            statLine2.setText("已尝试自动恢复失败 · 拔插一次或点此重试");
+            statLine2.setOnClickListener(v -> {
+                recoverAttempts = 0;
+                startAttempts = 0;
+                refresh();
+            });
+            emptyState.setVisibility(View.VISIBLE);
+            return;
+        }
+        needReset = true;
+        stopSession();
+        statLine1.setText("正在恢复画面…");
+        statLine2.setText("第 " + recoverAttempts + " 次重开");
+        scheduleRefresh(350L * recoverAttempts);
     }
 
     private String kindLabel(DeviceScanner.Dev dev) {

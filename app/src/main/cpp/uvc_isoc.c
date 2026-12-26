@@ -1114,6 +1114,23 @@ Java_com_thinker91130_camport_UvcIsoc_hexDump(JNIEnv *env, jclass clz) {
     return out;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_thinker91130_camport_UvcIsoc_resetDevice(JNIEnv *env, jclass clz, jint fd) {
+    (void) env;
+    (void) clz;
+    if (fd < 0) {
+        return -1;
+    }
+    /* 设备级复位：清掉上一次挂死没释放的等时预约与端点状态。只在 claim 之前调用。 */
+    if (ioctl(fd, USBDEVFS_RESET, 0) != 0) {
+        set_error("USBDEVFS_RESET");
+        LOGE("USBDEVFS_RESET fd=%d failed: %s", fd, strerror(errno));
+        return -errno;
+    }
+    LOGI("USBDEVFS_RESET fd=%d ok", fd);
+    return 0;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_thinker91130_camport_UvcIsoc_lastError(JNIEnv *env, jclass clz) {
     (void) clz;

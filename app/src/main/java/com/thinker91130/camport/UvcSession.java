@@ -24,6 +24,9 @@ public final class UvcSession {
         void onStats(float fps, int frames, int drops);
 
         void onState(String message);
+
+        /** 等时端点长时间不出数据（停滞）时回调，由上层整段拆掉重开。 */
+        void onStall();
     }
 
     public static final class Failure extends Exception {
@@ -50,6 +53,12 @@ public final class UvcSession {
     private int width;
     private int height;
     private String state = "";
+    /** 下一次开流是否先做设备级复位（仅等时）；失败/停滞重开时由上层置位。 */
+    private boolean needReset;
+
+    public void setNeedReset(boolean value) {
+        this.needReset = value;
+    }
 
     public UvcSession(Context context, DeviceScanner.Dev target, Listener listener) {
         this.context = context.getApplicationContext();
@@ -124,6 +133,21 @@ public final class UvcSession {
         connection = manager.openDevice(device);
         if (connection == null) {
             throw fail("打开设备失败");
+        }
+
+        /* 只在 claim 之前复位：清掉上一次挂死/热插拔残留的等时预约与端点状态。
+           复位后设备要重新挂回配置，等一小段再读描述符，否则控制传输容易超时。 */
+        if (needReset && !bulk) {
+            int rc = -1;
+            try {
+                rc = UvcIsoc.resetDevice(connection.getFileDescriptor());
+            } catch (Throwable t) {
+                Diag.log(context, "reset 异常 " + t);
+            }
+            Diag.log(context, "reset device rc=" + rc);
+            if (rc == 0) {
+                SystemClock.sleep(260);
+            }
         }
 
         byte[] raw = null;
@@ -450,9 +474,32 @@ public final class UvcSession {
         long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
+        /* 存活看门狗：等时端点若被控制器停了调度，URB 不完成也不报错，数字整屏冻结。
+           按「包数/帧数是否还在涨」判停滞；bulk 采集卡不走这条。 */
+        long lastCheck = SystemClock.elapsedRealtime();
+        long lastMove = lastCheck;
+        int seenPkts = -1;
+        int seenFrames = -1;
+        boolean stallReported = false;
         while (running && gen == SESSION_GEN.get()) {
             int n = UvcIsoc.poll(buffer);
             long now = SystemClock.elapsedRealtime();
+            if (!bulkMode && now - lastCheck >= 250) {
+                lastCheck = now;
+                int[] ws = UvcIsoc.stats();
+                int pkts = at(ws, 13);
+                int nativeFrames = at(ws, 0);
+                if (pkts != seenPkts || nativeFrames != seenFrames) {
+                    seenPkts = pkts;
+                    seenFrames = nativeFrames;
+                    lastMove = now;
+                } else if (!stallReported && now - lastMove > 800) {
+                    stallReported = true;
+                    Diag.log(context, "stall pkts=" + pkts + " frames=" + nativeFrames
+                            + " queue=" + at(ws, 22) + "x" + at(ws, 23) + "p");
+                    listener.onStall();
+                }
+            }
             if (now - lastDiag >= 1000) {
                 lastDiag = now;
                 int[] st = UvcIsoc.stats();

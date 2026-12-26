@@ -24,6 +24,13 @@ public final class UvcIsoc {
                                     int numUrbs, int packetsPerUrb, int bulkPayload, boolean bulk,
                                     int microFramesPerFrame);
 
+    /**
+     * 设备级复位（usbfs USBDEVFS_RESET）。只在 claim 之前调用：热插拔/上次进程挂死
+     * 残留的等时预约若没释放，控制器会拒绝调度，表现为提交 ENOMEM 或端点不出包。
+     * @return 0 成功，负数为 -errno
+     */
+    public static native int resetDevice(int fd);
+
     /** 取一帧，返回字节数，0 表示还没攒够一帧 */
     public static native int poll(byte[] out);
 
