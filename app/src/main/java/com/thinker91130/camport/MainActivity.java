@@ -210,6 +210,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyViewPrefs();
+        ensureStatusBarVisible();
         if (session != null && !streamSignature().equals(runningSignature)) {
             /* 设置页改过格式/帧率，回来重新开流 */
             stopSession();
@@ -656,15 +657,11 @@ public class MainActivity extends Activity {
         if (getRequestedOrientation() != target) {
             setRequestedOrientation(target);
         }
-        ensureCaptureStatusBarVisible();
+        ensureStatusBarVisible();
     }
 
-    /** HDMI 采集卡监看必须显示顶部通知栏。 */
-    private void ensureCaptureStatusBarVisible() {
-        DeviceScanner.Dev dev = currentDev;
-        if (dev == null || dev.kind != DeviceScanner.Kind.CAPTURE) {
-            return;
-        }
+    /** 预览界面始终保留系统顶部状态栏，不能依赖 USB 设备分类结果。 */
+    private void ensureStatusBarVisible() {
         Window window = getWindow();
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         window.setStatusBarColor(getResources().getColor(R.color.bg, getTheme()));
@@ -672,6 +669,7 @@ public class MainActivity extends Activity {
         int flags = decor.getSystemUiVisibility();
         flags &= ~(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 | View.SYSTEM_UI_FLAG_IMMERSIVE
                 | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         decor.setSystemUiVisibility(flags);
@@ -688,7 +686,7 @@ public class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            ensureCaptureStatusBarVisible();
+            ensureStatusBarVisible();
         }
     }
 
