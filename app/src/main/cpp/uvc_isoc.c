@@ -956,9 +956,9 @@ Java_com_thinker91130_camport_UvcIsoc_start0(JNIEnv *env, jclass clz,
     }
 
     /* 退让档位：
-       - 等时一条 URB 覆盖 packets 个微帧（1 微帧 = 125us），队列 urbs × packets 必须 ≥ 一帧的微帧数，
-         否则一帧还没收完队列就空了，必然断流。所以每 URB 包数有个下限，
-         先降包数到底限、再降 URB 数并按新 URB 数重算底限。
+       - microFrames 仅作诊断。URB 是持续回收并重投的环形队列，不能仅因队列窗口短于一帧
+         就断言会断流；也不能为凑足一帧微帧数盲目增加描述符，避免 xHCI ENOMEM。
+       - 等时资源不足时按预设档位逐级降低包数/URB 数；每个档位必须完整提交才算成功。
        - 批量没有微帧概念，沿用原档位。 */
     int attempts = 0;
     int submitted = 0;

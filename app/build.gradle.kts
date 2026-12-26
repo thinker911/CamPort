@@ -7,11 +7,15 @@ plugins {
 android {
     namespace = "com.thinker91130.camport"
     compileSdk = 36
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.thinker91130.camport"
         minSdk = 26
         targetSdk = 35
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
         versionCode = 45
         versionName = "0.3.41"
     }
@@ -34,6 +38,13 @@ android {
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 

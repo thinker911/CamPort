@@ -19,7 +19,7 @@ public final class UvcIsoc {
                 bulkPayload, bulk, 0);
     }
 
-    /** microFramesPerFrame：一帧数据覆盖的微帧数，用来保证队列能连续喂满一帧 */
+    /** microFramesPerFrame：帧周期对应的微帧数，仅用于原生层诊断，不强制扩张 URB 队列。 */
     public static native int start0(int fd, int endpoint, int maxPacket, int frameCapacity,
                                     int numUrbs, int packetsPerUrb, int bulkPayload, boolean bulk,
                                     int microFramesPerFrame);

@@ -218,7 +218,7 @@ public final class UvcSession {
         this.urbs = urbs;
         this.bulkMode = bulk;
         gen = SESSION_GEN.incrementAndGet();
-        /* 一帧覆盖的微帧数（125us 一格），native 用它算「覆盖一帧」的最少包数 */
+        /* 帧周期对应的微帧数（125us 一格），仅供 native 诊断；不据此盲目增加 URB 数量。 */
         int microFrames = bulk ? 0 : (int) Math.ceil(Math.max(1, interval) / 1250.0);
         Diag.log(context, "coverage microFrames=" + microFrames + " urbs=" + urbs
                 + " packets=" + packets + " maxPacket=" + maxPayload);
