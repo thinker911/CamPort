@@ -210,7 +210,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyViewPrefs();
-        ensureStatusBarVisible();
+        applyStatusBarMode(currentDev);
         if (session != null && !streamSignature().equals(runningSignature)) {
             /* 设置页改过格式/帧率，回来重新开流 */
             stopSession();
@@ -657,36 +657,52 @@ public class MainActivity extends Activity {
         if (getRequestedOrientation() != target) {
             setRequestedOrientation(target);
         }
-        ensureStatusBarVisible();
+        applyStatusBarMode(dev);
     }
 
-    /** 预览界面始终保留系统顶部状态栏，不能依赖 USB 设备分类结果。 */
-    private void ensureStatusBarVisible() {
+    /** HDMI 采集卡全屏监看时隐藏顶部状态栏；普通摄像头保持系统默认显示。 */
+    private void applyStatusBarMode(DeviceScanner.Dev dev) {
         Window window = getWindow();
-        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        window.setStatusBarColor(getResources().getColor(R.color.bg, getTheme()));
         View decor = window.getDecorView();
+        boolean hide = dev != null && dev.kind == DeviceScanner.Kind.CAPTURE;
         int flags = decor.getSystemUiVisibility();
         flags &= ~(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 | View.SYSTEM_UI_FLAG_IMMERSIVE
                 | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-        decor.setSystemUiVisibility(flags);
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(true);
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                controller.show(WindowInsets.Type.statusBars());
+
+        if (hide) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            flags |= View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false);
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(WindowInsets.Type.statusBars());
+                }
+            }
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            window.setStatusBarColor(getResources().getColor(R.color.bg, getTheme()));
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(true);
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.show(WindowInsets.Type.statusBars());
+                }
             }
         }
+        decor.setSystemUiVisibility(flags);
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            ensureStatusBarVisible();
+            applyStatusBarMode(currentDev);
         }
     }
 
