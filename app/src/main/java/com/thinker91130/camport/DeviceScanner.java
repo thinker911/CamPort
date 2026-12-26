@@ -111,7 +111,10 @@ public final class DeviceScanner {
                 || joined.contains("macro")
                 || joined.contains("grabber");
 
-        Kind kind = (audio || nameLooksCapture) ? Kind.CAPTURE : Kind.CAMERA;
+        /* Bulk-only UVC video endpoints are treated as HDMI/capture devices even
+           when a generic adapter exposes neither an audio interface nor a useful USB name. */
+        Kind kind = (audio || nameLooksCapture || (bulk && !iso))
+                ? Kind.CAPTURE : Kind.CAMERA;
         String label = name.isEmpty() ? "USB 设备" : name;
         return new Dev(device, kind, label, iso, bulk, bulkPacket);
     }
