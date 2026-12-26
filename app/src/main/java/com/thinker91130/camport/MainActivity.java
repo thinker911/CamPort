@@ -21,6 +21,10 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -320,7 +324,14 @@ public class MainActivity extends Activity {
         shot.w = w;
         shot.h = h;
         if (!pumpQueue.offer(shot)) {
-            pumpSpare.offer(shot);       /* 队列满就丢这帧，绝不卡住取流线程 */
+            /* 预览优先显示最新帧：队列满时淘汰最旧帧，避免越积越延迟。 */
+            Shot stale = pumpQueue.poll();
+            if (stale != null) {
+                pumpSpare.offer(stale);
+            }
+            if (!pumpQueue.offer(shot)) {
+                pumpSpare.offer(shot);
+            }
         }
     }
 
@@ -644,6 +655,40 @@ public class MainActivity extends Activity {
         }
         if (getRequestedOrientation() != target) {
             setRequestedOrientation(target);
+        }
+        ensureCaptureStatusBarVisible();
+    }
+
+    /** HDMI 采集卡监看必须显示顶部通知栏。 */
+    private void ensureCaptureStatusBarVisible() {
+        DeviceScanner.Dev dev = currentDev;
+        if (dev == null || dev.kind != DeviceScanner.Kind.CAPTURE) {
+            return;
+        }
+        Window window = getWindow();
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        window.setStatusBarColor(getResources().getColor(R.color.bg, getTheme()));
+        View decor = window.getDecorView();
+        int flags = decor.getSystemUiVisibility();
+        flags &= ~(View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_IMMERSIVE
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        decor.setSystemUiVisibility(flags);
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(true);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.show(WindowInsets.Type.statusBars());
+            }
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            ensureCaptureStatusBarVisible();
         }
     }
 
