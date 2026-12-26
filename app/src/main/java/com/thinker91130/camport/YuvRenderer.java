@@ -148,6 +148,9 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
     @Override
     public void onSurfaceCreated(javax.microedition.khronos.opengles.GL10 gl,
                                  javax.microedition.khronos.egl.EGLConfig config) {
+        /* EGL context may be recreated; new texture IDs need fresh storage. */
+        texW = 0;
+        texH = 0;
         program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER);
         aPos = GLES20.glGetAttribLocation(program, "aPos");
         uScale = GLES20.glGetUniformLocation(program, "uScale");
@@ -223,7 +226,8 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
             Diag.frameCount++;
         }
 
-        if (fresh || texW != w || texH != h) {
+        if (texW != w || texH != h) {
+            /* Allocate texture storage only when resolution changes. */
             GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
             GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
@@ -234,6 +238,16 @@ public final class YuvRenderer implements GLSurfaceView.Renderer {
                     GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, uv);
             texW = w;
             texH = h;
+        } else if (fresh) {
+            /* Reuse allocated storage; per-frame TexImage2D reallocations can stall the GPU. */
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, w, h,
+                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, y);
+
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texUV);
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, w / 2, h,
+                    GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, uv);
         }
 
         GLES20.glUseProgram(program);
