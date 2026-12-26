@@ -99,6 +99,14 @@ typedef struct {
     int parkedPkts[64];
     int parkedCount;
     long long parkedRetryAt;
+    /* 等时环卡死自愈：URB 长时间一只都不回收、也没有错误上报时，
+       多半是控制器把端点停掉了（周期环欠载/漏服务后被 xHCI 停掉）。
+       这时 DISCARD 收回在飞的 URB、对端点 CLEAR_HALT、再整批重投。 */
+    long long lastReapMs;
+    long long beatMs;
+    int reapCount;
+    int quietRecover;      /* 卡死自愈次数（诊断） */
+    int quietDiscard;      /* 最近一次自愈收回的 URB 数（诊断） */
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -654,28 +662,118 @@ static void shrink_urb(uvc_t *c, struct usbdevfs_urb *u, int p) {
     }
 }
 
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 单只 URB 重投：ENOMEM 时逐级减半，宁可个别 URB 变小，也不让队列闭死 */
+static int resubmit_one(uvc_t *c, struct usbdevfs_urb *u, int p, int *outPkts) {
+    for (int t = 0; t < 6; t++) {
+        if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) == 0) {
+            if (outPkts != NULL) {
+                *outPkts = p;
+            }
+            return 1;
+        }
+        if (errno == ENOMEM && p > 1 && u->type == USBDEVFS_URB_TYPE_ISO) {
+            p /= 2;
+            shrink_urb(c, u, p);
+            c->shrinkCount++;
+            if (c->resubmitErrno == 0) {
+                c->resubmitErrno = ENOMEM;
+            }
+            continue;
+        }
+        if (c->resubmitErrno == 0) {
+            c->resubmitErrno = errno;
+        }
+        usleep(500);
+    }
+    return 0;
+}
+
+/* 等时环卡死自愈：一只 URB 都不完成、也没有错误上报时，把在飞的 URB 全部
+   DISCARD 收回，对端点做 CLEAR_HALT 把被控制器停掉的端点重新起来，再整批重投。
+   只在等时通路上做；bulk 采集卡不走这里。 */
+static void quiet_recover(uvc_t *c) {
+    int discarded = 0;
+    for (int i = 0; i < c->numUrbs; i++) {
+        struct usbdevfs_urb *u = c->urbs != NULL ? c->urbs[i] : NULL;
+        if (u == NULL) {
+            continue;
+        }
+        if (ioctl(c->fd, USBDEVFS_DISCARDURB, u) == 0) {
+            discarded++;
+        }
+    }
+    struct usbdevfs_urb *drain = NULL;
+    int drained = 0;
+    while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &drain) == 0 && drain != NULL) {
+        drained++;
+    }
+    int ep = c->ep;
+    int clearRc = ioctl(c->fd, USBDEVFS_CLEAR_HALT, &ep);
+    int submitted = 0;
+    for (int i = 0; i < c->numUrbs; i++) {
+        struct usbdevfs_urb *u = c->urbs != NULL ? c->urbs[i] : NULL;
+        if (u == NULL) {
+            continue;
+        }
+        int p = (c->urbPkts[i] > 0) ? c->urbPkts[i] : c->packets;
+        reset_urb(c, u, p);
+        int got = p;
+        if (resubmit_one(c, u, p, &got)) {
+            c->urbPkts[i] = got;
+            submitted++;
+        } else if (c->parkedCount < 64) {
+            c->parkedPkts[c->parkedCount] = got;
+            c->parkedUrbs[c->parkedCount++] = u;
+        } else {
+            c->urbsLost++;
+        }
+    }
+    c->quietRecover++;
+    c->quietDiscard = drained;
+    LOGI("quiet recover #%d discarded=%d drained=%d clear_halt=%d(%s) submitted=%d/%d",
+         c->quietRecover, discarded, drained, clearRc,
+         clearRc == 0 ? "ok" : strerror(errno), submitted, c->numUrbs);
+}
+
 static void *uvc_thread(void *arg) {
     uvc_t *c = (uvc_t *) arg;
+    c->lastReapMs = now_ms();
+    c->beatMs = c->lastReapMs;
     while (c->running) {
         struct usbdevfs_urb *u = NULL;
         int r = ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u);
         if (r < 0) {
             if (errno == EAGAIN) {
-                if (c->parkedCount > 0) {
-                    struct timespec ts;
-                    clock_gettime(CLOCK_MONOTONIC, &ts);
-                    long long now = (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-                    if (now >= c->parkedRetryAt) {
-                        c->parkedRetryAt = now + 200;
-                        for (int k = 0; k < c->parkedCount; ) {
-                            if (ioctl(c->fd, USBDEVFS_SUBMITURB, c->parkedUrbs[k]) == 0) {
-                                c->parkedUrbs[k] = c->parkedUrbs[--c->parkedCount];
-                                c->parkedPkts[k] = c->parkedPkts[c->parkedCount];
-                            } else {
-                                k++;
-                            }
+                long long now = now_ms();
+                if (c->parkedCount > 0 && now >= c->parkedRetryAt) {
+                    c->parkedRetryAt = now + 200;
+                    for (int k = 0; k < c->parkedCount; ) {
+                        if (ioctl(c->fd, USBDEVFS_SUBMITURB, c->parkedUrbs[k]) == 0) {
+                            c->parkedUrbs[k] = c->parkedUrbs[--c->parkedCount];
+                            c->parkedPkts[k] = c->parkedPkts[c->parkedCount];
+                        } else {
+                            k++;
                         }
                     }
+                }
+                /* 等时环卡死：250ms 一只都不完成也没有错误 → 收回重投 + 端点 CLEAR_HALT。
+                   每只 URB 只覆盖 8 个微帧，整个环不过 32ms，控制器偶发欠载就会把端点停掉，
+                   端点一停就再也不回收，表现为「数字全 0、帧数不动」。 */
+                if (!c->bulk && c->reapCount > 0
+                    && now - c->lastReapMs > 250 && c->quietRecover < 64) {
+                    quiet_recover(c);
+                    c->lastReapMs = now_ms();
+                }
+                if (now - c->beatMs >= 1000) {
+                    c->beatMs = now;
+                    LOGI("hb reaps=%d quietAgo=%lldms recover=%d frames=%d",
+                         c->reapCount, now - c->lastReapMs, c->quietRecover, c->frames);
                 }
                 usleep(1000);
                 continue;
@@ -728,41 +826,25 @@ static void *uvc_thread(void *arg) {
         int idx = urb_index(c, u);
         int p = (idx >= 0 && c->urbPkts[idx] > 0) ? c->urbPkts[idx] : c->packets;
         reset_urb(c, u, p);
+        c->reapCount++;
+        c->lastReapMs = now_ms();
         /* 重投失败不能把 URB 丢掉，否则队列只会越来越浅（0.3.23 就是塌到 1 只）。
            ENOMEM 的来源是 xHCI 要为一整批 iso 描述符扩环，同一时刻重排的太多就失败：
            逐级把这只 URB 的包数减半再投，宁可个别 URB 变小，也不让队列闭死。 */
-        int back = 0;
-        for (int t = 0; t < 6; t++) {
-            if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) == 0) {
-                back = 1;
-                break;
-            }
-            if (errno == ENOMEM && p > 1) {
-                p /= 2;
-                shrink_urb(c, u, p);
-                c->shrinkCount++;
-                if (c->resubmitErrno == 0) {
-                    c->resubmitErrno = ENOMEM;
-                }
-                continue;
-            }
-            if (c->resubmitErrno == 0) {
-                c->resubmitErrno = errno;
-            }
-            usleep(500);
-        }
+        int got = p;
+        int back = resubmit_one(c, u, p, &got);
         if (back) {
             if (idx >= 0) {
-                c->urbPkts[idx] = p;
+                c->urbPkts[idx] = got;
             }
-            if (p < c->minPkts) {
-                c->minPkts = p;
+            if (got < c->minPkts) {
+                c->minPkts = got;
             }
         } else {
             c->errors++;
             c->errResubmit++;
             if (c->parkedCount < 64) {
-                c->parkedPkts[c->parkedCount] = p;
+                c->parkedPkts[c->parkedCount] = got;
                 c->parkedUrbs[c->parkedCount++] = u;
             } else {
                 c->urbsLost++;          /* 暂存也满了，这只 URB 只能放弃 */
@@ -1057,7 +1139,7 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[5] = g_ctx->xferMax;
         values[6] = g_ctx->resync;
         values[7] = g_ctx->bulkHdr;
-        values[8] = g_ctx->loose;
+        values[8] = g_ctx->bulk ? g_ctx->loose : g_ctx->quietRecover;
         values[9] = g_ctx->stride;
         values[10] = g_ctx->bulkOff;
         values[11] = g_ctx->strideScore;

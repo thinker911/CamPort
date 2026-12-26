@@ -67,6 +67,10 @@ public class MainActivity extends Activity {
     private boolean needReset;
     /** 停滞自愈次数上限；有帧进来归零 */
     private int recoverAttempts;
+    /** 出帧后停摆时「流级重启」的次数上限；只有连续出帧足够久才归零 */
+    private int muteRestarts;
+    /** 自恢复后连续收到的帧数：太少说明只是闪一下，不重置重试计数 */
+    private int framesSinceRecover;
     private Runnable pendingStartRetry;
     private boolean foreground = true;
 
@@ -534,7 +538,15 @@ public class MainActivity extends Activity {
         session = new UvcSession(this, dev, new UvcSession.Listener() {
             @Override
             public void onFrame(byte[] data, int length, int width, int height) {
-                recoverAttempts = 0;   /* 有帧进来说明链路是活的，自愈计数归零 */
+                if (framesSinceRecover < Integer.MAX_VALUE) {
+                    framesSinceRecover++;
+                }
+                /* 只闪一两帧就停摆的不该把重试计数清零，否则会无限重开；
+                   连续出帧超过 25 帧才算链路真的恢复了 */
+                if (framesSinceRecover > 25) {
+                    recoverAttempts = 0;
+                    muteRestarts = 0;
+                }
                 YuvRenderer r = renderer;
                 GLSurfaceView s = surface;
                 if (r == null || s == null) {
@@ -583,9 +595,16 @@ public class MainActivity extends Activity {
             public void onStall() {
                 runOnUiThread(MainActivity.this::recoverFromStall);
             }
+
+            @Override
+            public void onMute() {
+                runOnUiThread(MainActivity.this::restartStream);
+            }
         });
 
         session.setNeedReset(needReset);
+        framesSinceRecover = 0;
+        muteRestarts = 0;
         try {
             session.start();
             needReset = false;
@@ -667,8 +686,8 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 开流成功但端点不出数据（热插拔后控制器没调度端点）：整段拆掉、复位设备、
-     * 退避后重开，最多 3 次；都拉不回来就明确提示拔插。bulk 采集卡不走这条看门狗。
+     * 开流成功但端点一只包都不回：先就地重启数据流两次（不动设备不复位），
+     * 再退回复位重开，累计 6 次拉不回来才明确提示拔插。bulk 采集卡不走这条看门狗。
      */
     private void recoverFromStall() {
         if (session == null) {
@@ -676,7 +695,14 @@ public class MainActivity extends Activity {
         }
         recoverAttempts++;
         Diag.log(this, "recover start try=" + recoverAttempts);
-        if (recoverAttempts > 3) {
+        /* 前一两次先就地重启数据流（停流→alt=0→alt=1→重投 URB，不动设备也不复位），
+           native 侧同时有「等时环卡死」自愈：端点被控制器停掉时收回重投 + CLEAR_HALT。 */
+        if (recoverAttempts <= 2 && session.restartStream()) {
+            statLine1.setText("正在重新申请数据流…");
+            statLine2.setText("第 " + recoverAttempts + " 次");
+            return;
+        }
+        if (recoverAttempts > 6) {
             stopSession();
             needReset = true;
             statLine1.setText("设备未出流");
@@ -690,10 +716,32 @@ public class MainActivity extends Activity {
             return;
         }
         needReset = true;
+        framesSinceRecover = 0;
         stopSession();
         statLine1.setText("正在恢复画面…");
         statLine2.setText("第 " + recoverAttempts + " 次重开");
-        scheduleRefresh(350L * recoverAttempts);
+        scheduleRefresh(500L * recoverAttempts);
+    }
+
+    /**
+     * 已经出过帧、但端点随后只回零长包（设备停了送流）：先就地重启数据流，
+     * 会话和屏幕上最后一帧都保留，不拆不召回。重启连续失败才退回整段重开。
+     */
+    private void restartStream() {
+        UvcSession s = session;
+        if (s == null) {
+            return;
+        }
+        muteRestarts++;
+        Diag.log(this, "mute restart try=" + muteRestarts);
+        if (muteRestarts <= 4 && s.restartStream()) {
+            framesSinceRecover = 0;
+            statLine2.setText("已重新请求数据流（第 " + muteRestarts + " 次）");
+            return;
+        }
+        /* 流级重启也拉不回来，退回整段重开（会复位设备） */
+        Diag.log(this, "mute 自动重启失败，改为整段重开");
+        recoverFromStall();
     }
 
     private String kindLabel(DeviceScanner.Dev dev) {

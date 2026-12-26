@@ -25,8 +25,11 @@ public final class UvcSession {
 
         void onState(String message);
 
-        /** 等时端点长时间不出数据（停滞）时回调，由上层整段拆掉重开。 */
+        /** 等时端点从开机就没出过任何包：由上层整段拆掉、复位设备、重开。 */
         void onStall();
+
+        /** 已经出过帧、但端点随后不再送数据：先就地重启数据流，不要拆会话。 */
+        void onMute();
     }
 
     public static final class Failure extends Exception {
@@ -59,6 +62,19 @@ public final class UvcSession {
     public void setNeedReset(boolean value) {
         this.needReset = value;
     }
+
+    /* 开流参数留档：端点停发后用同一套参数就地重启数据流，不必拆会话重来 */
+    private int sFd = -1;
+    private int sEp;
+    private int sMaxPacket;
+    private int sFrameCap;
+    private int sUrbs;
+    private int sPackets;
+    private int sBulkPayload;
+    private int sMicroFrames;
+    private volatile int streamRestarts;
+    /** 本会话累计出了多少帧（跨流级重启不清零），用来区分「从没出过帧」与「出过又停摆」 */
+    private volatile int framesEver;
 
     public UvcSession(Context context, DeviceScanner.Dev target, Listener listener) {
         this.context = context.getApplicationContext();
@@ -242,6 +258,7 @@ public final class UvcSession {
         this.urbs = urbs;
         this.bulkMode = bulk;
         gen = SESSION_GEN.incrementAndGet();
+        framesEver = 0;
         /* 帧周期对应的微帧数（125us 一格），仅供 native 诊断；不据此盲目增加 URB 数量。 */
         int microFrames = bulk ? 0 : (int) Math.ceil(Math.max(1, interval) / 1250.0);
         Diag.log(context, "coverage microFrames=" + microFrames + " urbs=" + urbs
@@ -249,6 +266,14 @@ public final class UvcSession {
         int started = UvcIsoc.start0(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk,
                 microFrames);
+        sFd = connection.getFileDescriptor();
+        sEp = streamEp.getAddress();
+        sMaxPacket = maxPayload;
+        sFrameCap = frameSize;
+        sUrbs = urbs;
+        sPackets = packets;
+        sBulkPayload = bulk ? negotiatedPayload : 0;
+        sMicroFrames = microFrames;
         if (started <= 0) {
             String err = safeLastError();
             Diag.nativeError = err.isEmpty() ? "—" : err;
@@ -269,6 +294,84 @@ public final class UvcSession {
         running = true;
         worker = new Thread(() -> loop(frameSize), "camport-frames");
         worker.start();
+    }
+
+    /**
+     * 端点已经出过帧、随后只回零长包（设备不再往端点送数据）时就地重启数据流：
+     * 先停取流线程（避免 poll 与 native 释放 URB 并发）→ alt=0 让设备退出流状态 →
+     * 收回在飞的 URB → 等一小段 → alt=1 重新进流并重投 URB → 重开取流线程。
+     * 不关设备、不复位、不拆会话，屏幕上的最后一帧不会跟着消失。bulk 直接返回 false。
+     */
+    public synchronized boolean restartStream() {
+        if (connection == null || streamInterface == null || altZeroInterface == null) {
+            return false;
+        }
+        if (bulkMode || sFd < 0) {
+            return false;
+        }
+        /* 1. 先让 Java 取流线程退出：native 释放时若有 poll 在跑会读到已释放的 ctx */
+        running = false;
+        SESSION_GEN.incrementAndGet();
+        Thread t = worker;
+        worker = null;
+        if (t != null) {
+            try {
+                t.join(1200);
+            } catch (InterruptedException ignored) {
+            }
+            if (t.isAlive()) {
+                Diag.log(context, "restart 取流线程未退出，放弃流级重启");
+                running = true;
+                gen = SESSION_GEN.incrementAndGet();
+                worker = new Thread(() -> loop(sFrameCap), "camport-frames");
+                worker.start();
+                return false;
+            }
+        }
+        /* 2. 端点停发 → 收 URB → 重新进流 → 重投 */
+        try {
+            connection.setInterface(altZeroInterface);
+        } catch (Throwable ignored) {
+        }
+        try {
+            UvcIsoc.stop();
+        } catch (Throwable ignored) {
+        }
+        SystemClock.sleep(320);
+        boolean ok = false;
+        try {
+            ok = connection.setInterface(streamInterface);
+        } catch (Throwable e) {
+            Diag.log(context, "restart setInterface 异常 " + e);
+        }
+        if (!ok) {
+            Diag.log(context, "restart alt=1 失败");
+            return false;
+        }
+        int started = -1;
+        try {
+            started = UvcIsoc.start0(sFd, sEp, sMaxPacket, sFrameCap, sUrbs, sPackets,
+                    sBulkPayload, false, sMicroFrames);
+        } catch (Throwable e) {
+            Diag.log(context, "restart start 异常 " + e);
+        }
+        if (started <= 0) {
+            Diag.log(context, "restart 失败 started=" + started + " err=" + safeLastError());
+            return false;
+        }
+        /* 3. 重开取流线程 */
+        gen = SESSION_GEN.incrementAndGet();
+        running = true;
+        worker = new Thread(() -> loop(sFrameCap), "camport-frames");
+        worker.start();
+        streamRestarts++;
+        Diag.log(context, "restart ok urbs=" + started + " 第 " + streamRestarts + " 次");
+        return true;
+    }
+
+    /** 本会话就地重启数据流的次数（诊断用） */
+    public int streamRestarts() {
+        return streamRestarts;
     }
 
     public void stop() {
@@ -475,16 +578,24 @@ public final class UvcSession {
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
         /* 存活看门狗：等时端点若被控制器停了调度，URB 不完成也不报错，数字整屏冻结。
-           按「包数/帧数是否还在涨」判停滞；bulk 采集卡不走这条。 */
-        long lastCheck = SystemClock.elapsedRealtime();
-        long lastMove = lastCheck;
+           分两种情况区别对待：
+           - 开流后从来没出过帧（帧数=0 且包数=0）：判定启动失败，交给上层复位重开；
+           - 已经出过帧、随后只回零长包：设备停了送流，就地重启数据流，别拆会话。 */
+        long startAt = SystemClock.elapsedRealtime();
+        long lastCheck = startAt;
+        long lastMove = startAt;
         int seenPkts = -1;
         int seenFrames = -1;
         boolean stallReported = false;
+        boolean muteReported = false;
+        /* 吞吐诊断：每秒真实包数 / 零长包数，除以 8000 微帧即主机实际轮询覆盖率 */
+        int prevPkts = -1;
+        int prevEmpty = -1;
+        long prevRateAt = startAt;
         while (running && gen == SESSION_GEN.get()) {
             int n = UvcIsoc.poll(buffer);
             long now = SystemClock.elapsedRealtime();
-            if (!bulkMode && now - lastCheck >= 250) {
+            if (!bulkMode && now - lastCheck >= 300) {
                 lastCheck = now;
                 int[] ws = UvcIsoc.stats();
                 int pkts = at(ws, 13);
@@ -493,11 +604,22 @@ public final class UvcSession {
                     seenPkts = pkts;
                     seenFrames = nativeFrames;
                     lastMove = now;
-                } else if (!stallReported && now - lastMove > 800) {
-                    stallReported = true;
-                    Diag.log(context, "stall pkts=" + pkts + " frames=" + nativeFrames
-                            + " queue=" + at(ws, 22) + "x" + at(ws, 23) + "p");
-                    listener.onStall();
+                    stallReported = false;
+                    muteReported = false;
+                } else if (framesEver == 0) {
+                    /* 一帧都没出过：给设备 2 秒预热，之后连续 1.5 秒没包才算启动失败 */
+                    if (!stallReported && now - startAt > 2000 && now - lastMove > 1500) {
+                        stallReported = true;
+                        Diag.log(context, "stall pkts=" + pkts + " frames=0"
+                                + " queue=" + at(ws, 22) + "x" + at(ws, 23) + "p");
+                        listener.onStall();
+                    }
+                } else if (!muteReported && now - lastMove > 1800) {
+                    /* 出过帧之后停摆：只重启数据流，会话与画面都留着 */
+                    muteReported = true;
+                    Diag.log(context, "mute pkts=" + pkts + " frames=" + nativeFrames
+                            + " restarts=" + streamRestarts);
+                    listener.onMute();
                 }
             }
             if (now - lastDiag >= 1000) {
@@ -509,6 +631,7 @@ public final class UvcSession {
                 } catch (Throwable ignored) {
                 }
                 Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
+                        + " rst=" + streamRestarts
                         + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
                         + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
                         + " resync=" + at(st, 6) + " hdr=" + at(st, 7)
@@ -526,7 +649,24 @@ public final class UvcSession {
                         + " stErr=" + at(st, 26) + " reErr=" + at(st, 27)
                         + " lost=" + at(st, 28) + " lastSt=" + at(st, 29)
                         + " reErrno=" + at(st, 30) + " shrink=" + at(st, 31)
-                        + " minP=" + at(st, 32))));
+                        + " minP=" + at(st, 32) + " qr=" + at(st, 8))));
+                if (!bulkMode) {
+                    /* 每秒真实包数 / 零长包数 → 主机轮询覆盖率。设备「停发」还是「主机没轮询到」看这里分。 */
+                    int tPkts = at(st, 13);
+                    int tEmpty = at(st, 14);
+                    long dt = Math.max(1, now - prevRateAt);
+                    int pktps = prevPkts < 0 ? 0 : Math.max(0, (int) ((tPkts - prevPkts) * 1000L / dt));
+                    int emptyps = prevEmpty < 0 ? 0 : Math.max(0, (int) ((tEmpty - prevEmpty) * 1000L / dt));
+                    int cover = (int) Math.round((pktps + emptyps) * 100.0 / 8000.0);
+                    /* 每帧需要 614400 字节；按 maxPacket 折成「每秒能拼出多少帧」 */
+                    int needPktps = sMaxPacket > 0 ? (int) (sFrameCap / sMaxPacket) : 0;
+                    Diag.log(context, "iso rate pktps=" + pktps + " emptyps=" + emptyps
+                            + " cover=" + cover + "% fcap=" + sFrameCap
+                            + " pktPerFrame=" + needPktps);
+                    prevPkts = tPkts;
+                    prevEmpty = tEmpty;
+                    prevRateAt = now;
+                }
                 if (bulkMode) {
                     String dump = null;
                     try {
@@ -546,6 +686,7 @@ public final class UvcSession {
                 Diag.log(context, "first frame bytes=" + n);
             }
             frames++;
+            framesEver++;
             windowFrames++;
             listener.onFrame(buffer, n, width, height);
 
