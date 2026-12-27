@@ -883,13 +883,30 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         }
     }
 
-    /* 带宽不足时逐级退让。0.3.47 先试「包数更多、URB 更少」的组合：
-       实测 32×16 只能投进 16 只（约 32ms 的环），用 32 包/只可以在同样带宽下
-       把补投次数减半；投不进的 URB 挂 parked，由取流线程持续补回。 */
+    /* 0.3.56：开局档位顺序按真机实测调整。同机同线下稳定 30fps、零丢帧的一次是
+       16 只 × 8 包（≈16ms 覆盖、单只 buffer 更小，内核更容易分配）；而 16 包大 URB
+       在内存碎片/周期表紧张时常常只投进 5~6 只，环覆盖不足导致整帧短缺被丢。
+       因此先用 8 包 + 满 URB 池，再向 16/4/2/32 包退让。投不进的 URB 仍挂 parked，
+       由取流线程按 0.3.49 的简单节奏持续补回，不做环上限和拆档重投。 */
     int attempts = 0;
     int submitted = 0;
-    int packetsTry[5] = {packets * 2, packets, packets, packets / 2, 2};
-    int urbsTry[5] = {16, numUrbs, numUrbs / 2, numUrbs / 2, 4};
+    int packetsTry[5];
+    int urbsTry[5];
+    if (c->bulk) {
+        /* 采集卡 bulk 线路保持 0.3.49 原档位，不随等时调优改动 */
+        int bp[5] = {packets * 2, packets, packets, packets / 2, 2};
+        int bn[5] = {16, numUrbs, numUrbs / 2, numUrbs / 2, 4};
+        memcpy(packetsTry, bp, sizeof(bp));
+        memcpy(urbsTry, bn, sizeof(bn));
+    } else {
+        int halfP = packets / 2 > 0 ? packets / 2 : 1;
+        int quarterP = packets / 4 > 0 ? packets / 4 : 1;
+        /* 8 包 + 满池优先，再向 16/4/2/32 退让 */
+        int ip[5] = {halfP, packets, quarterP, 2, packets * 2};
+        int in[5] = {numUrbs, numUrbs, numUrbs / 2, numUrbs / 2, 16};
+        memcpy(packetsTry, ip, sizeof(ip));
+        memcpy(urbsTry, in, sizeof(in));
+    }
     for (int i = 0; i < 5 && submitted <= 0; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
         int n = urbsTry[i] > 0 ? urbsTry[i] : 1;

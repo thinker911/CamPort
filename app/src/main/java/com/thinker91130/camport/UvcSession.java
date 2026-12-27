@@ -60,15 +60,32 @@ public final class UvcSession {
     private int height;
     private String state = "";
 
+    /* 0.3.56：开局残环时的「整体重新枚举」（彻底关连接再开，等价软件拔插）。
+       与 0.3.50~0.3.54 的常驻看门狗不同：只在开局判定一次、每会话最多 2 次。 */
+    private final Object lifeLock = new Object();
+    private volatile boolean disposed;
+    private int fullReopens;
+    private final java.util.concurrent.atomic.AtomicBoolean reopenQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final int MAX_FULL_REOPENS = 2;
+    /** 覆盖包数低于该值（约 12ms）视为环覆盖不足 */
+    private static final int MIN_COVERAGE_PACKETS = 96;
+
     public UvcSession(Context context, DeviceScanner.Dev target, Listener listener) {
         this.context = context.getApplicationContext();
         this.target = target;
         this.listener = listener;
+        Diag.autoReopens = 0;
     }
 
     /** 本次会话已做过的流级重启次数，供状态行显示 */
     public int restarts() {
         return restarts;
+    }
+
+    /** 0.3.56 整体重新枚举次数，供状态行/报告显示 */
+    public int fullReopens() {
+        return fullReopens;
     }
 
     public int width() {
@@ -89,11 +106,13 @@ public final class UvcSession {
     }
 
     public void start() throws Failure {
-        try {
-            openAndStart();
-        } catch (Failure failure) {
-            close();
-            throw failure;
+        synchronized (lifeLock) {
+            try {
+                openAndStart();
+            } catch (Failure failure) {
+                close();
+                throw failure;
+            }
         }
     }
 
@@ -189,6 +208,8 @@ public final class UvcSession {
 
         Diag.log(context, "pick format=" + format.index + (format.mjpeg ? " MJPEG" : " YUY2")
                 + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval);
+        Diag.banner(context, width, height,
+                (bulk ? "bulk" : "isoc") + " interval=" + interval);
 
         if (!connection.claimInterface(streamIf, true)) {
             throw fail("claim 接口失败（id=" + streamIf.getId() + " alt="
@@ -259,6 +280,15 @@ public final class UvcSession {
     }
 
     public void stop() {
+        synchronized (lifeLock) {
+            /* 用户/界面主动结束：之后即使重枚举线程在等锁，也不允许再自动开流 */
+            disposed = true;
+            teardownLocked();
+        }
+    }
+
+    /** 释放取流线程、native 上下文与 USB 接口/连接；调用方持有 lifeLock。 */
+    private void teardownLocked() {
         running = false;
         SESSION_GEN.incrementAndGet();   /* 让本会话的取流线程立刻失效 */
         Thread t = worker;
@@ -289,6 +319,82 @@ public final class UvcSession {
         streamInterface = null;
         altZeroInterface = null;
         close();
+    }
+
+    /**
+     * 0.3.56：开局环覆盖不足、丢帧严重时，由取流线程请求一次「整体重新枚举」。
+     * 在独立线程里彻底关闭连接再重新 open/probe/commit（等价软件拔插），
+     * 不阻塞取流线程；每会话最多 {@link #MAX_FULL_REOPENS} 次，不做常驻看门狗。
+     */
+    private void requestFullReopen(String reason) {
+        if (disposed || bulkMode || fullReopens >= MAX_FULL_REOPENS) {
+            return;
+        }
+        if (!reopenQueued.compareAndSet(false, true)) {
+            return;
+        }
+        fullReopens++;
+        Diag.autoReopens = fullReopens;
+        Diag.log(context, "auto full reopen #" + fullReopens + " reason=" + reason);
+        try {
+            listener.onState("USB 开局缓冲不足，正在重新枚举…");
+        } catch (Throwable ignored) {
+        }
+        Thread reopen = new Thread(() -> {
+            SystemClock.sleep(400);
+            try {
+                synchronized (lifeLock) {
+                    if (disposed) {
+                        return;
+                    }
+                    teardownLocked();
+                    if (disposed) {
+                        return;
+                    }
+                    try {
+                        start();
+                        Diag.log(context, "auto full reopen #" + fullReopens + " ok");
+                    } catch (Failure failure) {
+                        String msg = failure.getMessage() == null ? "打开失败" : failure.getMessage();
+                        Diag.log(context, "auto full reopen #" + fullReopens + " 失败 " + msg);
+                        try {
+                            listener.onState("重新枚举失败：" + msg + "（可手动拔插）");
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } finally {
+                reopenQueued.set(false);
+            }
+        }, "camport-reopen");
+        reopen.setDaemon(true);
+        reopen.start();
+    }
+
+    /** 开局 4 秒时判定一次：环覆盖不足且确实丢帧/出帧慢，才整体重枚举，避免误触发。 */
+    private void maybeReopenAtStartup(int[] st, int deliveredFrames, long elapsedMs) {
+        if (bulkMode || disposed || fullReopens >= MAX_FULL_REOPENS || reopenQueued.get()) {
+            return;
+        }
+        if (elapsedMs < 4000) {
+            return;
+        }
+        int inflight = at(st, 22);
+        int perUrb = at(st, 23);
+        int drops = at(st, 2);
+        int shorts = at(st, 17);
+        int coverage = inflight > 0 && perUrb > 0 ? inflight * perUrb : 0;
+        boolean starved = coverage > 0 && coverage < MIN_COVERAGE_PACKETS;
+        boolean lossy = drops >= 20
+                || (deliveredFrames > 0 && drops > deliveredFrames / 2);
+        boolean slowStart = deliveredFrames < 30;
+        boolean nearlyNoFrames = deliveredFrames < 10;
+        boolean bad = nearlyNoFrames
+                || ((starved || lossy) && (lossy || slowStart));
+        if (bad) {
+            requestFullReopen("cover=" + coverage + " inflight=" + inflight + "x" + perUrb
+                    + " drops=" + drops + " short=" + shorts + " frames=" + deliveredFrames);
+        }
     }
 
     private void close() {
@@ -497,6 +603,9 @@ public final class UvcSession {
         /* 起步要等一个 EOF 对齐，首帧宽限 5 秒，避免看门狗在开流阶段就反复重启 */
         long watchdogGraceUntil = SystemClock.elapsedRealtime() + 5000;
         int consecutiveErrors = 0;
+        /* 0.3.56：只在开局判定一次是否需要整体重新枚举 */
+        final long loopStartedAt = SystemClock.elapsedRealtime();
+        boolean startupChecked = false;
         while (running && gen == SESSION_GEN.get()) {
             try {
                 int n = UvcIsoc.poll(buffer);
@@ -536,6 +645,10 @@ public final class UvcSession {
                             + "/EP" + at(st, 37) + "/OV" + at(st, 38) + "/X" + at(st, 39)
                             + "/O" + at(st, 40) + " last=" + at(st, 41)
                             + " urbSt=" + at(st, 42) + "/" + at(st, 43))));
+                    if (!startupChecked && now - loopStartedAt >= 4000) {
+                        startupChecked = true;
+                        maybeReopenAtStartup(st, frames, now - loopStartedAt);
+                    }
                 }
                 if (n <= 0) {
                     SystemClock.sleep(2);

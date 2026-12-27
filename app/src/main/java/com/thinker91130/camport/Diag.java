@@ -53,6 +53,9 @@ public final class Diag {
     public static volatile int loopTicks;
     public static volatile int logFailures;
 
+    /* 0.3.56：开局残环自动整体重枚举次数（由 UvcSession 写入，报告里可见） */
+    public static volatile int autoReopens;
+
     private Diag() {
     }
 
@@ -106,14 +109,19 @@ public final class Diag {
         sb.append("native ctx ").append(live == null ? "已释放" : "存活");
         int[] st = live != null ? live : nativeStats;
         if (st != null) {
+            int inflight = st.length > 22 ? st[22] : -1;
+            int perUrb = st.length > 23 ? st[23] : -1;
             sb.append("  帧数=").append(st.length > 0 ? st[0] : -1)
                     .append(" 错误=").append(st.length > 1 ? st[1] : -1)
                     .append(" 丢帧=").append(st.length > 2 ? st[2] : -1)
-                    .append(" 在环=").append(st.length > 22 ? st[22] : -1)
-                    .append(" cap=").append(st.length > 47 ? st[47] : -1)
-                    .append(" 卡死信号=").append(st.length > 45 ? st[45] : -1)
-                    .append(" 回收=").append(st.length > 46 ? st[46] : -1)
-                    .append(" poll=").append(st.length > 48 ? st[48] : -1);
+                    .append(" 在环=").append(inflight);
+            if (perUrb > 0) {
+                sb.append('x').append(perUrb).append('p');
+            }
+            sb.append(" 短帧=").append(st.length > 17 ? st[17] : -1)
+                    .append(" 补投失败=").append(st.length > 27 ? st[27] : -1)
+                    .append(" 停放=").append(st.length > 28 ? st[28] : -1)
+                    .append(" 重枚举=").append(autoReopens);
         }
         sb.append('\n');
         long since = loopLastAt == 0 ? -1 : (SystemClock.elapsedRealtime() - loopLastAt);
@@ -218,26 +226,66 @@ public final class Diag {
         }
     }
 
+    /**
+     * 0.3.56：开流分隔横幅。外部目录写失败时日志会落到内部目录，
+     * 没有明确分隔会让报告把几小时前的旧会话当成当前现场（0.3.55 报告就是这样）。
+     */
+    public static void banner(Context ctx, int w, int h, String extra) {
+        String version = "?";
+        try {
+            version = ctx.getPackageManager()
+                    .getPackageInfo(ctx.getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+        }
+        log(ctx, "================ 会话开始 CamPort " + version
+                + " " + w + "x" + h + (extra == null ? "" : " " + extra) + " ================");
+    }
+
+    /** 外部/内部两个目录都可能有 session.log，取内容非空且修改时间最新的那份，避免旧文件遮住新日志。 */
+    private static File newestLogFile(Context app) {
+        File extDir = app.getExternalFilesDir(null);
+        File inDir = app.getFilesDir();
+        File ext = extDir == null ? null : new File(extDir, FILE);
+        File internal = new File(inDir, FILE);
+        boolean extOk = ext != null && ext.exists() && ext.length() > 0;
+        boolean inOk = internal.exists() && internal.length() > 0;
+        if (extOk && inOk) {
+            return ext.lastModified() >= internal.lastModified() ? ext : internal;
+        }
+        if (extOk) {
+            return ext;
+        }
+        if (inOk) {
+            return internal;
+        }
+        return null;
+    }
+
     public static String read(Context ctx) {
         try {
             Context app = ctx.getApplicationContext();
-            File dir = app.getExternalFilesDir(null);
-            String now = readFile(dir, FILE);
-            if (now == null || now.isEmpty()) {
-                now = readFile(app.getFilesDir(), FILE);
+            File cur = newestLogFile(app);
+            if (cur == null) {
+                return null;
             }
+            String now = readFile(cur.getParentFile(), FILE);
             if (now == null || now.isEmpty()) {
                 return null;
             }
-            /* 轮转后当前文件可能只有几行（刚切过），把 .1 的尾部拼上来，
+            /* 轮转后当前文件可能只有几行（刚切过），把同目录 .1 的尾部拼上来，
                否则现场只剩最后两秒的统计，判断不了开局 */
             int lines = countLines(now);
             if (lines >= 200) {
                 return now;
             }
-            String prev = readFile(dir, FILE + ".1");
-            if (prev == null) {
-                prev = readFile(app.getFilesDir(), FILE + ".1");
+            String prev = readFile(cur.getParentFile(), FILE + ".1");
+            if (prev == null || prev.isEmpty()) {
+                File otherDir = app.getExternalFilesDir(null);
+                if (otherDir != null && !otherDir.equals(cur.getParentFile())) {
+                    prev = readFile(otherDir, FILE + ".1");
+                } else if (!app.getFilesDir().equals(cur.getParentFile())) {
+                    prev = readFile(app.getFilesDir(), FILE + ".1");
+                }
             }
             if (prev == null || prev.isEmpty()) {
                 return now;

@@ -489,17 +489,10 @@ public class MainActivity extends Activity {
                     }
                     statLine1.setText(String.format(java.util.Locale.US, "%.1f FPS · %d×%d",
                             fps, session.width(), session.height()));
-                    /* 把自愈计数直接摆在屏幕上：卡住时截屏就能判定是「环排空重投救回来」
-                       还是「走到了流级重启」，不用等日志 */
-                    int[] st = Diag.nativeStats;
-                    int cap = st != null && st.length > 47 ? st[47] : 0;
-                    int stall = st != null && st.length > 45 ? st[45] : 0;
-                    int reaps = st != null && st.length > 46 ? st[46] : 0;
+                    /* 0.3.56：只显示丢帧与开局整体重枚举次数；环明细在诊断报告里 */
+                    int reopens = session.fullReopens();
                     statLine2.setText("延迟 — · 丢帧 " + drops
-                            + (cap > 0 ? " · 环 " + cap : "")
-                            + (stall > 0 || session.restarts() > 0
-                            ? " · 卡死 " + stall + " · 重启 " + session.restarts()
-                            : (reaps > 0 ? " · 回收 " + reaps : "")));
+                            + (reopens > 0 ? " · 重新枚举 " + reopens : ""));
                 });
             }
 
