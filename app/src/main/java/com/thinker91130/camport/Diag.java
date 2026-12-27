@@ -222,10 +222,47 @@ public final class Diag {
         try {
             Context app = ctx.getApplicationContext();
             File dir = app.getExternalFilesDir(null);
-            File file = dir == null ? null : new File(dir, FILE);
-            if (file == null || !file.exists() || file.length() == 0) {
-                file = new File(app.getFilesDir(), FILE);
+            String now = readFile(dir, FILE);
+            if (now == null || now.isEmpty()) {
+                now = readFile(app.getFilesDir(), FILE);
             }
+            if (now == null || now.isEmpty()) {
+                return null;
+            }
+            /* 轮转后当前文件可能只有几行（刚切过），把 .1 的尾部拼上来，
+               否则现场只剩最后两秒的统计，判断不了开局 */
+            int lines = countLines(now);
+            if (lines >= 200) {
+                return now;
+            }
+            String prev = readFile(dir, FILE + ".1");
+            if (prev == null) {
+                prev = readFile(app.getFilesDir(), FILE + ".1");
+            }
+            if (prev == null || prev.isEmpty()) {
+                return now;
+            }
+            String[] old = prev.split("\n");
+            int keep = Math.min(old.length, 200 - lines);
+            StringBuilder sb = new StringBuilder();
+            for (int k = old.length - keep; k < old.length; k++) {
+                if (k >= 0) {
+                    sb.append(old[k]).append('\n');
+                }
+            }
+            sb.append(now);
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String readFile(File dir, String name) {
+        if (dir == null) {
+            return null;
+        }
+        try {
+            File file = new File(dir, name);
             if (!file.exists() || file.length() == 0) {
                 return null;
             }
@@ -234,8 +271,18 @@ public final class Diag {
                 int n = fis.read(buf);
                 return n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : null;
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static int countLines(String text) {
+        int n = 1;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') {
+                n++;
+            }
+        }
+        return n;
     }
 }

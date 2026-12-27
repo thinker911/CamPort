@@ -104,6 +104,8 @@ typedef struct {
     long long lastReapMs;    /* 最近一次成功回收到 URB 的时刻 */
     int stalls;              /* 判定为「环停止回收」的次数（只发信号，不做破坏性操作） */
     int reapCount;           /* 本次会话累计回收到 URB 的只数，判活证据 */
+    int refillCursor;        /* 补投轮转起点，避免卡在固定失败的那只 URB 上 */
+    int refillFailRounds;    /* 连续整轮补投全失败次数 */
     int pollCalls;           /* Java 调 poll 的次数，判活证据 */
     int needRestart;         /* 环已停止回收，通知 Java 做流级重启 */
 } uvc_t;
@@ -621,20 +623,25 @@ static int refill_ring(uvc_t *c) {
         return 0;
     }
     int inFlight = c->numUrbs - c->parkedCount;
-    for (int i = 0; i < c->numUrbs && inFlight < c->urbCap; i++) {
-        if (!c->parked[i]) {
+    int tried = 0;
+    /* 轮转起点：绝不老从第 0 只开始试。实测有一只 URB 的 buffer 落在不好提交的区域时，
+       原来的实现每轮只重试它、失败即 break，其余 10 只永远没机会 —— 环就永远长不回来。 */
+    c->refillCursor %= c->numUrbs;
+    for (int k = 0; k < c->numUrbs && inFlight < c->urbCap; k++) {
+        int i = (c->refillCursor + k) % c->numUrbs;
+        if (!c->parked[i] || c->urbs[i] == NULL) {
             continue;
         }
-        if (c->urbs[i] == NULL) {
-            continue;
-        }
+        tried++;
         if (submit_one(c, c->urbs[i], i) == 0) {
             ok++;
             inFlight++;
-        } else {
-            usleep(1000);
-            break;
         }
+    }
+    c->refillCursor = (c->refillCursor + 1) % c->numUrbs;
+    if (tried > 0 && ok == 0) {
+        c->refillFailRounds++;
+        usleep(1000);
     }
     c->urbsReal = c->numUrbs - c->parkedCount;
     return ok;
@@ -904,7 +911,7 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     c->aligned = 0;
     c->strictEof = c->bulk ? 0 : 1;
     /* 等时环上限：实测 16 只 × 16 包（≈32ms 覆盖）稳定，推过 16 只控制器就停调度 */
-    c->urbCap = c->bulk ? numUrbs : (numUrbs > 16 ? 16 : numUrbs);
+    c->urbCap = c->bulk ? numUrbs : (numUrbs > 24 ? 24 : numUrbs);
     c->lastReapMs = now_ms();
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
@@ -934,15 +941,48 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
        阶梯固定为 16×16 → 8×16 → 4×16 → 2×16，每档 URB 内存都更小，退让只会更宽松。 */
     int attempts = 0;
     int submitted = 0;
+    /* 0.3.54：验收标准从「投进一只就算成功」改成「至少要投进 MIN_INFLIGHT 只」。
+       实测只投进 6 只 ×16 包（≈12ms 环）时根本撑不住：帧只拼到 40KB/614KB，
+       绝大多数帧中途丢包被判丢帧，画面又慢又卡。投不满就换更小的包继续试 ——
+       每只包数越小、buffer 越小，同样内存能塞进更多只，环覆盖时间反而更长。 */
+    const int MIN_INFLIGHT = 8;
     int p0 = packets > 0 ? packets : 16;
-    int packetsTry[4] = {p0, p0 / 2 > 0 ? p0 / 2 : 1, p0 / 4 > 0 ? p0 / 4 : 1, 2};
-    int urbsTry[4] = {c->urbCap, c->urbCap, c->urbCap, c->urbCap};
-    for (int i = 0; i < 4 && submitted <= 0; i++) {
+    int packetsTry[5] = {p0, p0 / 2 > 0 ? p0 / 2 : 1, p0 / 4 > 0 ? p0 / 4 : 1,
+                         2, 1};
+    int pool = numUrbs > 16 ? numUrbs : 16;
+    int bestSub = 0;
+    int bestP = p0;
+    int bestN = pool;
+    for (int i = 0; i < 5 && submitted < MIN_INFLIGHT; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
-        int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
         attempts++;
-        submitted = alloc_and_submit(c, p, n);
-        if (submitted <= 0) {
+        submitted = alloc_and_submit(c, p, pool);
+        if (submitted >= MIN_INFLIGHT) {
+            bestSub = submitted;   /* 直接采用这一档 */
+            bestP = p;
+            bestN = pool;
+            break;
+        }
+        if (submitted > bestSub) {
+            bestSub = submitted;
+            bestP = p;
+            bestN = pool;
+        }
+        if (i == 4) {
+            break;
+        }
+        /* 这一档不够用：先拆掉，再试下一档；最好的一档在最后重投 */
+        free_urbs(c);
+        free(c->urbs);
+        free(c->buffers);
+        free(c->parked);
+        c->parked = NULL;
+        c->urbs = NULL;
+        c->buffers = NULL;
+    }
+    if (submitted < MIN_INFLIGHT && bestSub > 0) {
+        /* 所有档都投不满：把最后那档拆干净，再用投进最多的一档重来，至少把它补到能跑 */
+        if (c->urbs != NULL) {
             free_urbs(c);
             free(c->urbs);
             free(c->buffers);
@@ -950,6 +990,10 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
             c->parked = NULL;
             c->urbs = NULL;
             c->buffers = NULL;
+        }
+        submitted = alloc_and_submit(c, bestP, bestN);
+        if (submitted > 0) {
+            LOGI("best-effort tier packets=%d urbs=%d inflight=%d", bestP, bestN, submitted);
         }
     }
     if (submitted <= 0) {
@@ -1061,7 +1105,7 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[47] = g_ctx->urbCap;
         values[48] = g_ctx->pollCalls;
     }
-    jintArray arr = (*env)->NewIntArray(env, 44);
+    jintArray arr = (*env)->NewIntArray(env, 50);
     (*env)->SetIntArrayRegion(env, arr, 0, 44, values);
     return arr;
 }
