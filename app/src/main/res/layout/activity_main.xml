@@ -130,6 +130,17 @@
             android:src="@drawable/ic_cap_rotate" />
 
         <ImageButton
+            android:id="@+id/capReconnect"
+            android:layout_width="64dp"
+            android:layout_height="40dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_capsule"
+            android:contentDescription="重置 USB 并重新连接"
+            android:padding="9dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_cap_reconnect" />
+
+        <ImageButton
             android:id="@+id/capSettings"
             android:layout_width="64dp"
             android:layout_height="40dp"

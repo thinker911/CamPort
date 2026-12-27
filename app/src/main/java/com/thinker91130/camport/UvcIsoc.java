@@ -29,4 +29,7 @@ public final class UvcIsoc {
 
     /** 原生判定「排空重投也没救回来」，返回并清零重启请求；>0 表示需要流级重启 */
     public static native int clearRestart();
+
+    /** 0.3.57：对已打开的 usbfs fd 发 USBDEVFS_RESET（设备级复位，接近物理拔插）；0 成功 */
+    public static native int resetFd(int fd);
 }

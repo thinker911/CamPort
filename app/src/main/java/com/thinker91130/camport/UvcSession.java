@@ -35,6 +35,8 @@ public final class UvcSession {
     private final Context context;
     private final DeviceScanner.Dev target;
     private final Listener listener;
+    /** 当前使用的 USB 设备；USB 复位重枚举后按设备名从 UsbManager 重新取对象 */
+    private volatile UsbDevice usbDevice;
 
     private UsbDeviceConnection connection;
     private UsbInterface streamInterface;
@@ -60,21 +62,19 @@ public final class UvcSession {
     private int height;
     private String state = "";
 
-    /* 0.3.56：开局残环时的「整体重新枚举」（彻底关连接再开，等价软件拔插）。
-       与 0.3.50~0.3.54 的常驻看门狗不同：只在开局判定一次、每会话最多 2 次。 */
+    /* 0.3.57：只保留用户手动触发的「USB 复位重连」。0.3.56 的开局自动重枚举实测
+       在设备不吐帧时连试 2 次仍为 0 帧，已移除；不再有任何常驻/自动重启逻辑。 */
     private final Object lifeLock = new Object();
     private volatile boolean disposed;
-    private int fullReopens;
-    private final java.util.concurrent.atomic.AtomicBoolean reopenQueued =
+    private int reconnectCount;
+    private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
-    private static final int MAX_FULL_REOPENS = 2;
-    /** 覆盖包数低于该值（约 12ms）视为环覆盖不足 */
-    private static final int MIN_COVERAGE_PACKETS = 96;
 
     public UvcSession(Context context, DeviceScanner.Dev target, Listener listener) {
         this.context = context.getApplicationContext();
         this.target = target;
         this.listener = listener;
+        this.usbDevice = target.device;
         Diag.autoReopens = 0;
     }
 
@@ -83,9 +83,13 @@ public final class UvcSession {
         return restarts;
     }
 
-    /** 0.3.56 整体重新枚举次数，供状态行/报告显示 */
+    /** 手动 USB 复位重连次数，供状态行/报告显示 */
     public int fullReopens() {
-        return fullReopens;
+        return reconnectCount;
+    }
+
+    public boolean isReconnecting() {
+        return reconnecting.get();
     }
 
     public int width() {
@@ -118,7 +122,7 @@ public final class UvcSession {
 
     private void openAndStart() throws Failure {
         UsbManager manager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
-        UsbDevice device = target.device;
+        UsbDevice device = usbDevice != null ? usbDevice : target.device;
         if (manager == null) {
             throw fail("USB 服务不可用");
         }
@@ -210,6 +214,7 @@ public final class UvcSession {
                 + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval);
         Diag.banner(context, width, height,
                 (bulk ? "bulk" : "isoc") + " interval=" + interval);
+        Diag.markStreamStart(width, height);
 
         if (!connection.claimInterface(streamIf, true)) {
             throw fail("claim 接口失败（id=" + streamIf.getId() + " alt="
@@ -281,14 +286,15 @@ public final class UvcSession {
 
     public void stop() {
         synchronized (lifeLock) {
-            /* 用户/界面主动结束：之后即使重枚举线程在等锁，也不允许再自动开流 */
+            /* 用户/界面主动结束：之后即使重连线程在等锁，也不允许再自动开流 */
             disposed = true;
-            teardownLocked();
+            teardownLocked(false);
         }
     }
 
-    /** 释放取流线程、native 上下文与 USB 接口/连接；调用方持有 lifeLock。 */
-    private void teardownLocked() {
+    /** 释放取流线程、native 上下文与 USB 接口/连接；调用方持有 lifeLock。
+     * @param resetDevice 关闭前是否发 USBDEVFS_RESET（手动重连时用，接近物理拔插） */
+    private void teardownLocked(boolean resetDevice) {
         running = false;
         SESSION_GEN.incrementAndGet();   /* 让本会话的取流线程立刻失效 */
         Thread t = worker;
@@ -307,94 +313,108 @@ public final class UvcSession {
             UvcIsoc.stop();
         } catch (Throwable ignored) {
         }
-        if (connection != null && streamInterface != null) {
+        int fd = -1;
+        if (connection != null) {
             try {
-                if (altZeroInterface != null) {
-                    connection.setInterface(altZeroInterface);
-                }
-                connection.releaseInterface(streamInterface);
+                fd = connection.getFileDescriptor();
             } catch (Throwable ignored) {
+            }
+            if (streamInterface != null) {
+                try {
+                    if (altZeroInterface != null) {
+                        connection.setInterface(altZeroInterface);
+                    }
+                    connection.releaseInterface(streamInterface);
+                } catch (Throwable ignored) {
+                }
             }
         }
         streamInterface = null;
         altZeroInterface = null;
+        if (resetDevice && fd >= 0) {
+            try {
+                int r = UvcIsoc.resetFd(fd);
+                Diag.log(context, "USBDEVFS_RESET fd=" + fd + " ret=" + r);
+            } catch (Throwable ex) {
+                Diag.log(context, "USBDEVFS_RESET 异常 " + ex);
+            }
+        }
         close();
+        if (resetDevice) {
+            /* 等设备重新枚举 / 控制器周期调度清空，再重新 open */
+            SystemClock.sleep(800);
+        }
     }
 
     /**
-     * 0.3.56：开局环覆盖不足、丢帧严重时，由取流线程请求一次「整体重新枚举」。
-     * 在独立线程里彻底关闭连接再重新 open/probe/commit（等价软件拔插），
-     * 不阻塞取流线程；每会话最多 {@link #MAX_FULL_REOPENS} 次，不做常驻看门狗。
+     * 0.3.57：用户手动「重置重连」。后台执行 USB 设备复位 + 彻底重开，
+     * 不做任何自动触发与次数上限（只防止并发点击）；用户退出页面即放弃。
      */
-    private void requestFullReopen(String reason) {
-        if (disposed || bulkMode || fullReopens >= MAX_FULL_REOPENS) {
+    public void reconnectUsb() {
+        if (disposed || !reconnecting.compareAndSet(false, true)) {
             return;
         }
-        if (!reopenQueued.compareAndSet(false, true)) {
-            return;
-        }
-        fullReopens++;
-        Diag.autoReopens = fullReopens;
-        Diag.log(context, "auto full reopen #" + fullReopens + " reason=" + reason);
+        reconnectCount++;
+        Diag.autoReopens = reconnectCount;
+        final int seq = reconnectCount;
+        Diag.log(context, "manual USB reconnect #" + seq);
         try {
-            listener.onState("USB 开局缓冲不足，正在重新枚举…");
+            listener.onState("正在重置 USB 设备并重新连接…");
         } catch (Throwable ignored) {
         }
-        Thread reopen = new Thread(() -> {
-            SystemClock.sleep(400);
+        Thread th = new Thread(() -> {
+            String error = null;
             try {
                 synchronized (lifeLock) {
                     if (disposed) {
                         return;
                     }
-                    teardownLocked();
+                    teardownLocked(true);
                     if (disposed) {
                         return;
                     }
+                    reacquireDevice();
                     try {
                         start();
-                        Diag.log(context, "auto full reopen #" + fullReopens + " ok");
+                        Diag.log(context, "manual USB reconnect #" + seq + " ok");
                     } catch (Failure failure) {
-                        String msg = failure.getMessage() == null ? "打开失败" : failure.getMessage();
-                        Diag.log(context, "auto full reopen #" + fullReopens + " 失败 " + msg);
-                        try {
-                            listener.onState("重新枚举失败：" + msg + "（可手动拔插）");
-                        } catch (Throwable ignored) {
-                        }
+                        error = failure.getMessage() == null ? "打开失败" : failure.getMessage();
+                        Diag.log(context, "manual USB reconnect #" + seq + " 失败 " + error);
                     }
                 }
+            } catch (Throwable t) {
+                error = String.valueOf(t);
+                Diag.log(context, "manual USB reconnect 异常 " + t);
             } finally {
-                reopenQueued.set(false);
+                reconnecting.set(false);
             }
-        }, "camport-reopen");
-        reopen.setDaemon(true);
-        reopen.start();
+            final String msg = error;
+            try {
+                listener.onState(msg == null ? "USB 已重新连接" : "重连失败：" + msg + "（可物理拔插）");
+            } catch (Throwable ignored) {
+            }
+        }, "camport-usb-reset");
+        th.setDaemon(true);
+        th.start();
     }
 
-    /** 开局 4 秒时判定一次：环覆盖不足且确实丢帧/出帧慢，才整体重枚举，避免误触发。 */
-    private void maybeReopenAtStartup(int[] st, int deliveredFrames, long elapsedMs) {
-        if (bulkMode || disposed || fullReopens >= MAX_FULL_REOPENS || reopenQueued.get()) {
+    /** USB 复位后按设备路径重新获取 UsbDevice 对象并等待授权写回；最多约 3 秒。 */
+    private void reacquireDevice() {
+        String name = target.device.getDeviceName();
+        UsbManager manager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
+        if (manager == null || name == null) {
             return;
         }
-        if (elapsedMs < 4000) {
-            return;
+        for (int i = 0; i < 20; i++) {
+            UsbDevice d = manager.getDeviceList().get(name);
+            if (d != null && manager.hasPermission(d)) {
+                usbDevice = d;
+                Diag.log(context, "reacquire device ok " + name);
+                return;
+            }
+            SystemClock.sleep(150);
         }
-        int inflight = at(st, 22);
-        int perUrb = at(st, 23);
-        int drops = at(st, 2);
-        int shorts = at(st, 17);
-        int coverage = inflight > 0 && perUrb > 0 ? inflight * perUrb : 0;
-        boolean starved = coverage > 0 && coverage < MIN_COVERAGE_PACKETS;
-        boolean lossy = drops >= 20
-                || (deliveredFrames > 0 && drops > deliveredFrames / 2);
-        boolean slowStart = deliveredFrames < 30;
-        boolean nearlyNoFrames = deliveredFrames < 10;
-        boolean bad = nearlyNoFrames
-                || ((starved || lossy) && (lossy || slowStart));
-        if (bad) {
-            requestFullReopen("cover=" + coverage + " inflight=" + inflight + "x" + perUrb
-                    + " drops=" + drops + " short=" + shorts + " frames=" + deliveredFrames);
-        }
+        Diag.log(context, "reacquire device 超时，沿用原 UsbDevice 对象");
     }
 
     private void close() {
@@ -599,13 +619,7 @@ public final class UvcSession {
         long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
-        long lastRestartCheck = SystemClock.elapsedRealtime();
-        /* 起步要等一个 EOF 对齐，首帧宽限 5 秒，避免看门狗在开流阶段就反复重启 */
-        long watchdogGraceUntil = SystemClock.elapsedRealtime() + 5000;
         int consecutiveErrors = 0;
-        /* 0.3.56：只在开局判定一次是否需要整体重新枚举 */
-        final long loopStartedAt = SystemClock.elapsedRealtime();
-        boolean startupChecked = false;
         while (running && gen == SESSION_GEN.get()) {
             try {
                 int n = UvcIsoc.poll(buffer);
@@ -645,10 +659,6 @@ public final class UvcSession {
                             + "/EP" + at(st, 37) + "/OV" + at(st, 38) + "/X" + at(st, 39)
                             + "/O" + at(st, 40) + " last=" + at(st, 41)
                             + " urbSt=" + at(st, 42) + "/" + at(st, 43))));
-                    if (!startupChecked && now - loopStartedAt >= 4000) {
-                        startupChecked = true;
-                        maybeReopenAtStartup(st, frames, now - loopStartedAt);
-                    }
                 }
                 if (n <= 0) {
                     SystemClock.sleep(2);

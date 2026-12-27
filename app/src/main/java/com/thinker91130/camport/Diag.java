@@ -21,6 +21,8 @@ public final class Diag {
 
     private static final String FILE = "session.log";
     private static final long MAX_SIZE = 64 * 1024;
+    /** 每次开流写入的会话分隔横幅前缀；导出报告时只保留最后一次横幅之后的内容 */
+    public static final String BANNER_MARK = "================ 会话开始";
 
     /* 显示层快照：源尺寸 / 视图尺寸 / 旋转 / 镜像，用来判断“画面不对”出在映射还是采集 */
     public static volatile int frameW;
@@ -71,6 +73,14 @@ public final class Diag {
         sessionSince = active ? SystemClock.elapsedRealtime() : 0;
     }
 
+    /** 会话内部重连（不经过 MainActivity）后刷新尺寸与计时，避免报告里的“已持续”还是首次开流时间。 */
+    public static void markStreamStart(int w, int h) {
+        sessionActive = true;
+        sessionW = w;
+        sessionH = h;
+        sessionSince = SystemClock.elapsedRealtime();
+    }
+
     public static String display() {
         String aspect = "—";
         if (frameW > 0 && frameH > 0 && viewW > 0 && viewH > 0) {
@@ -119,9 +129,13 @@ public final class Diag {
                 sb.append('x').append(perUrb).append('p');
             }
             sb.append(" 短帧=").append(st.length > 17 ? st[17] : -1)
+                    .append(" 数据包=").append(st.length > 13 ? st[13] : -1)
+                    .append(" 空包=").append(st.length > 14 ? st[14] : -1)
+                    .append(" EOF=").append(st.length > 15 ? st[15] : -1)
+                    .append(" FID跳变=").append(st.length > 16 ? st[16] : -1)
                     .append(" 补投失败=").append(st.length > 27 ? st[27] : -1)
                     .append(" 停放=").append(st.length > 28 ? st[28] : -1)
-                    .append(" 重枚举=").append(autoReopens);
+                    .append(" 重连=").append(autoReopens);
         }
         sb.append('\n');
         long since = loopLastAt == 0 ? -1 : (SystemClock.elapsedRealtime() - loopLastAt);
@@ -261,7 +275,29 @@ public final class Diag {
         return null;
     }
 
+    /** 报告入口：只导出最后一次「会话开始」横幅之后的日志，避免几小时前的旧会话被拼进来。 */
     public static String read(Context ctx) {
+        String merged = readMerged(ctx);
+        if (merged == null || merged.isEmpty()) {
+            return merged;
+        }
+        int idx = merged.lastIndexOf(BANNER_MARK);
+        if (idx >= 0) {
+            return merged.substring(idx);
+        }
+        /* 旧版本没写横幅：只保留最后 120 行，尽量不把上一轮现场带进报告 */
+        String[] lines = merged.split("\n");
+        if (lines.length <= 120) {
+            return merged;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int k = lines.length - 120; k < lines.length; k++) {
+            sb.append(lines[k]).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String readMerged(Context ctx) {
         try {
             Context app = ctx.getApplicationContext();
             File cur = newestLogFile(app);

@@ -171,6 +171,7 @@ public class MainActivity extends Activity {
         findViewById(R.id.capCamera).setOnClickListener(v -> takePhoto());
         findViewById(R.id.capRecord).setOnClickListener(v -> toggleRecord());
         findViewById(R.id.capRotate).setOnClickListener(v -> toggleRotateArc());
+        findViewById(R.id.capReconnect).setOnClickListener(v -> manualReconnect());
         findViewById(R.id.capSettings).setOnClickListener(v -> openSettings());
 
         IntentFilter filter = new IntentFilter();
@@ -278,6 +279,20 @@ public class MainActivity extends Activity {
 
     private void openSettings() {
         startActivity(new Intent(this, SettingsActivity.class));
+    }
+
+    /** 手动 USB 设备复位 + 重新枚举：画面卡死/零帧时不用弯腰拔线 */
+    private void manualReconnect() {
+        UvcSession s = session;
+        if (s == null) {
+            hint("还没连接设备");
+            return;
+        }
+        if (s.isReconnecting()) {
+            hint("正在重置重连…");
+            return;
+        }
+        s.reconnectUsb();
     }
 
     // ---------------- 帧搬运 ----------------
@@ -489,10 +504,10 @@ public class MainActivity extends Activity {
                     }
                     statLine1.setText(String.format(java.util.Locale.US, "%.1f FPS · %d×%d",
                             fps, session.width(), session.height()));
-                    /* 0.3.56：只显示丢帧与开局整体重枚举次数；环明细在诊断报告里 */
+                    /* 0.3.57：只显示丢帧与手动 USB 重连次数；环明细在诊断报告里 */
                     int reopens = session.fullReopens();
                     statLine2.setText("延迟 — · 丢帧 " + drops
-                            + (reopens > 0 ? " · 重新枚举 " + reopens : ""));
+                            + (reopens > 0 ? " · USB重连 " + reopens : ""));
                 });
             }
 

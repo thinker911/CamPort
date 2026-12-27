@@ -901,9 +901,10 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     } else {
         int halfP = packets / 2 > 0 ? packets / 2 : 1;
         int quarterP = packets / 4 > 0 ? packets / 4 : 1;
-        /* 8 包 + 满池优先，再向 16/4/2/32 退让 */
+        /* 0.3.57：首档回到真机实测流畅的 16x8p（16 只 URB、每只 8 包），
+           不再用 32 只满池；仅当一档完全提交失败时才向 16/4/2/32 包退让。 */
         int ip[5] = {halfP, packets, quarterP, 2, packets * 2};
-        int in[5] = {numUrbs, numUrbs, numUrbs / 2, numUrbs / 2, 16};
+        int in[5] = {16, numUrbs, numUrbs / 2, numUrbs / 2, 16};
         memcpy(packetsTry, ip, sizeof(ip));
         memcpy(urbsTry, in, sizeof(in));
     }
@@ -1050,4 +1051,22 @@ Java_com_thinker91130_camport_UvcIsoc_stop(JNIEnv *env, jclass clz) {
     g_ctx = NULL;
     LOGI("stopping, frames=%d errors=%d drops=%d", c->frames, c->errors, c->drops);
     release_ctx(c);
+}
+
+/* 0.3.57：手动重连前的设备级 USB 复位。必须在 URB 全部回收、接口释放后、close 前调用；
+   返回 ioctl 结果（0 成功，-1 失败且 errno 保留）。 */
+JNIEXPORT jint JNICALL
+Java_com_thinker91130_camport_UvcIsoc_resetFd(JNIEnv *env, jclass clz, jint fd) {
+    (void) env;
+    (void) clz;
+    if (fd < 0) {
+        return -1;
+    }
+    int rc = ioctl(fd, USBDEVFS_RESET, 0);
+    int savedErrno = errno;
+    LOGI("USBDEVFS_RESET fd=%d rc=%d errno=%d", fd, rc, savedErrno);
+    if (rc < 0) {
+        errno = savedErrno;
+    }
+    return rc == 0 ? 0 : -savedErrno;
 }
