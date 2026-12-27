@@ -212,14 +212,15 @@ public final class UvcSession {
         height = frame.height;
         int frameSize = width * height * 2;
 
+        /* 0.3.59：横幅先写，保证下面的 pick 行一定落在“当前会话”段里不被截掉 */
+        Diag.banner(context, width, height,
+                (bulk ? "bulk" : "isoc") + " interval=" + interval);
+        Diag.markStreamStart(width, height);
         Diag.log(context, "pick format=" + format.index + (format.mjpeg ? " MJPEG" : " YUY2")
                 + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval
                 + " default=" + frame.defaultInterval + " intervals=" + frame.intervals
                 + " resPref=" + Prefs.getString(context, Prefs.RESOLUTION, "auto")
                 + " fpsPref=" + Prefs.getString(context, Prefs.FPS, "auto"));
-        Diag.banner(context, width, height,
-                (bulk ? "bulk" : "isoc") + " interval=" + interval);
-        Diag.markStreamStart(width, height);
 
         if (!connection.claimInterface(streamIf, true)) {
             throw fail("claim 接口失败（id=" + streamIf.getId() + " alt="
@@ -666,6 +667,9 @@ public final class UvcSession {
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
         int consecutiveErrors = 0;
+        /* 0.3.59：实测码率（KB/s）与上一秒的累计字节，用来区分“设备少发”和“本地漏采” */
+        int lastDataKB = -1;
+        long lastRateAt = SystemClock.elapsedRealtime();
         while (running && gen == SESSION_GEN.get()) {
             try {
                 int n = UvcIsoc.poll(buffer);
@@ -686,10 +690,20 @@ public final class UvcSession {
                         Diag.nativeError = err == null || err.isEmpty() ? "—" : err;
                     } catch (Throwable ignored) {
                     }
+                    /* 0.3.59：用累计字节差算实测码率，判断设备到底给了多少数据 */
+                    int dataKB = at(st, 44);
+                    int rateKB = -1;
+                    long dtMs = now - lastRateAt;
+                    if (lastDataKB >= 0 && dtMs > 0) {
+                        rateKB = (int) ((dataKB - lastDataKB) * 1000L / dtMs);
+                    }
+                    lastDataKB = dataKB;
+                    lastRateAt = now;
                     Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
                             + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
                             + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
                             + " resync=" + at(st, 6) + " hdr=" + at(st, 7)
+                            + " rateKB=" + rateKB + "/s fill=" + at(st, 47) + "%"
                             + (bulkMode ? (" stride=" + at(st, 9) + " off=" + at(st, 10)
                             + " score=" + at(st, 11) + " cand=" + Integer.toHexString(at(st, 12))
                             + " tail=" + at(st, 21))

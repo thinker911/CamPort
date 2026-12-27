@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <linux/usbdevice_fs.h>
 
@@ -102,6 +104,9 @@ typedef struct {
     unsigned long long dataBytes;
     int hdrErr;
     int hdrBad;
+    /* 0.3.59：已出帧的平均填充率（收到字节 / 整帧字节），用来看“是设备少发还是我们漏采” */
+    unsigned long long fillSum;
+    int fillCnt;
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -115,6 +120,10 @@ static void set_error(const char *where) {
 
 /* 一帧拼好后交给 Java */
 static void publish_frame(uvc_t *c) {
+    if (c->pendingLen > 0) {
+        c->fillSum += (unsigned long long) c->pendingLen;
+        c->fillCnt++;
+    }
     pthread_mutex_lock(&c->lock);
     if (c->readyLen > 0) {
         c->drops++;
@@ -179,6 +188,10 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
             publish_frame(c);
         } else {
             c->drops++;
+            if (c->pendingLen > 0) {
+                c->fillSum += (unsigned long long) c->pendingLen;
+                c->fillCnt++;
+            }
             c->pendingLen = 0;
         }
     }
@@ -203,6 +216,8 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
             publish_frame(c);
         } else if (c->pendingLen > 0) {
             /* 字节数差太多说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
+            c->fillSum += (unsigned long long) c->pendingLen;
+            c->fillCnt++;
             c->shortCnt++;
             c->shortSum += (long long) (c->frameCap - c->pendingLen);
             c->drops++;
@@ -630,8 +645,22 @@ static int refill_ring(uvc_t *c) {
     return ok;
 }
 
+/* 0.3.59：取流线程必须比 UI/GL 更早拿到 CPU。环一空掉的就是帧头，
+   所以这里尝试把自身 nice 提到 -16；app 无权限时静默失败，只记日志。 */
+static void boost_reap_thread(void) {
+    pid_t tid = (pid_t) syscall(SYS_gettid);
+    errno = 0;
+    int rc = setpriority(PRIO_PROCESS, (id_t) tid, -16);
+    if (rc == 0) {
+        LOGI("reap thread priority=-16 ok tid=%d", (int) tid);
+    } else {
+        LOGI("reap thread priority boost failed errno=%d tid=%d", errno, (int) tid);
+    }
+}
+
 static void *uvc_thread(void *arg) {
     uvc_t *c = (uvc_t *) arg;
+    boost_reap_thread();
     /* 批量线路保持 1ms 空闲节拍（行为与 0.3.23 一致）；等时降到 200µs，
        因为每只 URB 只覆盖 2ms 的流，1ms 的空闲等待就吃掉半个环的时间轴 */
     const int idleUs = c->bulk ? 1000 : 200;
@@ -912,10 +941,11 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     } else {
         int halfP = packets / 2 > 0 ? packets / 2 : 1;
         int quarterP = packets / 4 > 0 ? packets / 4 : 1;
-        /* 0.3.57：首档回到真机实测流畅的 16x8p（16 只 URB、每只 8 包），
-           不再用 32 只满池；仅当一档完全提交失败时才向 16/4/2/32 包退让。 */
+        /* 0.3.59：首档 32 只 URB × 8 包 = 32ms 覆盖（0.3.57 的 16ms 太浅，
+           取流线程被 UI 抢占 16ms 环就空了，丢的正好是下一帧的帧头）。
+           只有这一档完全提交失败时才向 16 包 / 4 包 / 2 包 / 32 包退让。 */
         int ip[5] = {halfP, packets, quarterP, 2, packets * 2};
-        int in[5] = {16, numUrbs, numUrbs / 2, numUrbs / 2, 16};
+        int in[5] = {numUrbs, numUrbs / 2, numUrbs / 4, numUrbs / 4, 16};
         memcpy(packetsTry, ip, sizeof(ip));
         memcpy(urbsTry, in, sizeof(in));
     }
@@ -1040,6 +1070,11 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[44] = (jint) (g_ctx->dataBytes / 1024ULL);
         values[45] = g_ctx->hdrErr;
         values[46] = g_ctx->hdrBad;
+        /* 0.3.59：已出帧平均填充率（%），配合 dataKB 判断丢的是设备数据还是本地漏采 */
+        values[47] = g_ctx->fillCnt > 0 && g_ctx->frameCap > 0
+                     ? (jint) ((g_ctx->fillSum / (unsigned long long) g_ctx->fillCnt) * 100ULL
+                               / (unsigned long long) g_ctx->frameCap)
+                     : 0;
     }
     jintArray arr = (*env)->NewIntArray(env, 48);
     (*env)->SetIntArrayRegion(env, arr, 0, 48, values);
