@@ -422,7 +422,9 @@ public class MainActivity extends Activity {
         if (permissionAsked.add(dev.device.getDeviceName())) {
             requestUsbPermission(dev.device);
         } else {
-            statLine2.setText("未获得授权 · 拔插一次或点这里重试");
+            /* 系统弹窗每次插拔都问，是因为本应用还不是该 USB 设备的「默认应用」：
+               勾上「连接 HD camera 后一律打开 CamPort」再点确定，之后就一次性记住 */
+            statLine2.setText("未获得授权 · 请在系统弹窗勾选「一律打开」并确定，或点这里重试");
             statLine2.setOnClickListener(v -> {
                 permissionAsked.clear();
                 requestUsbPermission(dev.device);
