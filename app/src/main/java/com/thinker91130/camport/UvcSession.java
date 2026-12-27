@@ -502,33 +502,10 @@ public final class UvcSession {
                 int n = UvcIsoc.poll(buffer);
                 long now = SystemClock.elapsedRealtime();
                 Diag.loopLastAt = now;
-                /* 原生判定环已停止回收 → 流级重启。重启只在「流已经 2 秒没出帧」或
-                   「上次重启后又真的出过 25 帧」时做，另有 2 秒冷却，不会变成无限重开 */
-                if (!bulkMode && now - lastRestartCheck >= 200) {
-                    lastRestartCheck = now;
-                    int hint = 0;
-                    try {
-                        hint = UvcIsoc.clearRestart();
-                    } catch (Throwable ignored) {
-                    }
-                    boolean noFrame = now - lastFrameAt >= 3000;
-                    boolean inGrace = now < watchdogGraceUntil;
-                    boolean cooled = now - lastRestartAt >= 3000;
-                    /* 上次重启后真的恢复过几帧，才允许再重启；
-                       但如果重启后一帧都没回来，8 秒后再试一次，不留死路 */
-                    boolean recovered = restarts == 0 || frames - lastRestartFrames >= 5;
-                    boolean escalate = restarts > 0 && now - lastRestartAt >= 8000;
-                    if ((noFrame || hint > 0) && !inGrace && cooled && (recovered || escalate)) {
-                        lastRestartAt = now;
-                        boolean ok = restartStream();
-                        Diag.log(context, "watchdog restart " + (ok ? "ok" : "失败")
-                                + " hint=" + hint + " noFrame=" + noFrame + " frames=" + frames);
-                        if (ok) {
-                            lastRestartFrames = frames;
-                            lastFrameAt = now;
-                        }
-                    }
-                }
+                /* 0.3.55：撤销 0.3.50~0.3.54 的自动流级重启看门狗。
+                   实测它在开局环覆盖不足时反复 stop/重投，反而把正常取流节奏打断、
+                   出现用户看到的「一直在重开/更卡」。等时传输整体回到 0.3.49 行为：
+                   native 自己补投 parked URB，Java 只取帧和记录，不自动重开。 */
                 if (now - lastDiag >= 1000) {
                     lastDiag = now;
                     Diag.loopTicks++;
@@ -558,9 +535,7 @@ public final class UvcSession {
                             + " errno P" + at(st, 34) + "/I" + at(st, 35) + "/T" + at(st, 36)
                             + "/EP" + at(st, 37) + "/OV" + at(st, 38) + "/X" + at(st, 39)
                             + "/O" + at(st, 40) + " last=" + at(st, 41)
-                            + " urbSt=" + at(st, 42) + "/" + at(st, 43)
-                            + " cap=" + at(st, 47) + " stall=" + at(st, 45)
-                            + " rec=" + at(st, 46) + " rst=" + restarts)));
+                            + " urbSt=" + at(st, 42) + "/" + at(st, 43))));
                 }
                 if (n <= 0) {
                     SystemClock.sleep(2);
