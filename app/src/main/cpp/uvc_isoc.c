@@ -102,10 +102,10 @@ typedef struct {
     /* 0.3.50：环上限 + 卡死自愈 */
     int urbCap;              /* 在环 URB 上限（实测稳定值，超过会给控制器塞爆周期表） */
     long long lastReapMs;    /* 最近一次成功回收到 URB 的时刻 */
-    int recyclePending;      /* 已经排空重投过一次，等它是否恢复 */
-    int stalls;              /* 判定为「环停止回收」的次数 */
-    int recycles;            /* 排空重投次数 */
-    int needRestart;         /* 排空重投也救不回来，交给 Java 做流级重启 */
+    int stalls;              /* 判定为「环停止回收」的次数（只发信号，不做破坏性操作） */
+    int reapCount;           /* 本次会话累计回收到 URB 的只数，判活证据 */
+    int pollCalls;           /* Java 调 poll 的次数，判活证据 */
+    int needRestart;         /* 环已停止回收，通知 Java 做流级重启 */
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -640,60 +640,6 @@ static int refill_ring(uvc_t *c) {
     return ok;
 }
 
-/* 整环排空后重投：主机控制器不再回收时，把在环 URB 全撤下、收齐完成队列，再按上限投一批。
-   DISCARDURB 是异步的 —— 撤下的 URB 必须真的从完成队列回来才能重新提交，
-   所以这里带 200ms 超时循环 drain；收不回来就别假装成功，直接升级给 Java 流级重启
-   （stop 会 join 原生线程并彻底释放所有 URB，比在环里空转可靠）。 */
-static void recycle_ring(uvc_t *c) {
-    int inflight = c->numUrbs - c->parkedCount;
-    if (inflight <= 0) {
-        c->lastReapMs = now_ms();
-        c->recyclePending = 1;
-        return;
-    }
-    for (int i = 0; i < c->numUrbs; i++) {
-        if (c->urbs[i] != NULL && !c->parked[i]) {
-            ioctl(c->fd, USBDEVFS_DISCARDURB, c->urbs[i]);
-        }
-    }
-    int recovered = 0;
-    long long deadline = now_ms() + 200;
-    while (recovered < inflight && now_ms() < deadline) {
-        int got = 0;
-        struct usbdevfs_urb *u = NULL;
-        while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
-            int idx = urb_index(c, u);
-            if (idx >= 0 && !c->parked[idx]) {
-                c->parked[idx] = 1;
-                c->parkedCount++;
-                recovered++;
-            }
-            got++;
-            if (got > c->numUrbs) {
-                break;
-            }
-        }
-        if (recovered < inflight) {
-            usleep(200);
-        }
-    }
-    c->recycles++;
-    c->lastReapMs = now_ms();
-    if (recovered < inflight) {
-        /* 有 URB 撤不回来：环已经不可信，别重投（会把还在内核手里的 URB 顶成 EBUSY），
-           直接把重启请求交给 Java；Java 那边不再有「必须出过 25 帧」的门槛 */
-        c->needRestart = 1;
-        c->recyclePending = 0;
-        LOGI("recycle #%d: only %d/%d urb recovered -> ask restart", c->recycles,
-             recovered, inflight);
-        return;
-    }
-    refill_ring(c);
-    c->recyclePending = 1;
-    LOGI("recycle ring #%d: recovered=%d inflight=%d parked=%d", c->recycles,
-         recovered, c->numUrbs - c->parkedCount, c->parkedCount);
-}
-
 static void *uvc_thread(void *arg) {
     uvc_t *c = (uvc_t *) arg;
     /* 批量线路保持 1ms 空闲节拍（行为与 0.3.23 一致）；等时降到 200µs，
@@ -716,6 +662,7 @@ static void *uvc_thread(void *arg) {
                 break;
             }
             progress = 1;
+            c->reapCount++;
             int idx = urb_index(c, u);
             if (u->status != 0) {
                 c->errors++;
@@ -784,23 +731,17 @@ static void *uvc_thread(void *arg) {
         }
         if (progress) {
             c->lastReapMs = now_ms();
-            c->recyclePending = 0;
         } else if (!c->bulk) {
-            /* 300ms 一只都不回收、环里还有 URB：判定为「环停止回收」（实测表现为帧数冻结、
-               park=0、零传输错误），先排空重投；重投后再 700ms 仍无回收才请 Java 流级重启 */
+            /* 2 秒一只都不回收、环里还有 URB：判定为「环停止回收」（实测表现为帧数冻结、
+               park=0、零传输错误）。这里只发信号 —— 原生侧不再 DISCARD 撤环：
+               实测撤环后撤不回来的 URB 会把整环锁死，交给 Java 做流级重启更可靠。 */
             long long t = now_ms();
             int inFlight = c->numUrbs - c->parkedCount;
-            long long quiet = t - c->lastReapMs;
-            if (c->needRestart == 0 && inFlight > 0 && quiet >= 300) {
-                if (!c->recyclePending) {
-                    c->stalls++;
-                    recycle_ring(c);
-                } else if (quiet >= 700) {
-                    c->needRestart = 1;
-                    c->recyclePending = 0;
-                    c->lastReapMs = t;
-                    LOGI("ring still dead after recycle, ask java restart (stalls=%d)", c->stalls);
-                }
+            if (c->needRestart == 0 && inFlight > 0 && t - c->lastReapMs >= 2000) {
+                c->stalls++;
+                c->needRestart = 1;
+                LOGI("no urb reaped for %lld ms (stalls=%d inFlight=%d) -> ask restart",
+                     t - c->lastReapMs, c->stalls, inFlight);
             }
         }
         if (!progress) {
@@ -987,14 +928,16 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         }
     }
 
-    /* 带宽不足时逐级退让。0.3.47 先试「包数更多、URB 更少」的组合：
-       实测 32×16 只能投进 16 只（约 32ms 的环），用 32 包/只可以在同样带宽下
-       把补投次数减半；投不进的 URB 挂 parked，由取流线程持续补回。 */
+    /* 带宽/周期预算不足时逐级退让。0.3.53 不再先试 32 包/只：
+       实测这颗内窥镜跑得最干净的是「16 只 × 8~16 包」（16ms~32ms 的环），
+       而 32 包/只 × 16 只 = 64ms 周期预算时控制器能接受提交、却只回几帧就停调度。
+       阶梯固定为 16×16 → 8×16 → 4×16 → 2×16，每档 URB 内存都更小，退让只会更宽松。 */
     int attempts = 0;
     int submitted = 0;
-    int packetsTry[5] = {packets * 2, packets, packets, packets / 2, 2};
-    int urbsTry[5] = {16, numUrbs, numUrbs / 2, numUrbs / 2, 4};
-    for (int i = 0; i < 5 && submitted <= 0; i++) {
+    int p0 = packets > 0 ? packets : 16;
+    int packetsTry[4] = {p0, p0 / 2 > 0 ? p0 / 2 : 1, p0 / 4 > 0 ? p0 / 4 : 1, 2};
+    int urbsTry[4] = {c->urbCap, c->urbCap, c->urbCap, c->urbCap};
+    for (int i = 0; i < 4 && submitted <= 0; i++) {
         int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
         int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
         attempts++;
@@ -1040,6 +983,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
         return 0;
     }
     uvc_t *c = g_ctx;
+    c->pollCalls++;
     int copied = 0;
     pthread_mutex_lock(&c->lock);
     if (c->readyLen > 0) {
@@ -1055,7 +999,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[48] = {0};
+    jint values[50] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -1113,8 +1057,9 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[43] = g_ctx->urbStLast;
         values[44] = g_ctx->needRestart;      /* Java 读它决定是否流级重启（读完清零） */
         values[45] = g_ctx->stalls;
-        values[46] = g_ctx->recycles;
+        values[46] = g_ctx->reapCount;
         values[47] = g_ctx->urbCap;
+        values[48] = g_ctx->pollCalls;
     }
     jintArray arr = (*env)->NewIntArray(env, 44);
     (*env)->SetIntArrayRegion(env, arr, 0, 44, values);

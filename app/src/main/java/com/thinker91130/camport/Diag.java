@@ -48,6 +48,11 @@ public final class Diag {
     public static volatile int[] nativeStats;
     public static volatile String nativeError = "—";
 
+    /* 取流线程存活信号：最后一次循环的时刻、累计 tick、日志写入失败次数 */
+    public static volatile long loopLastAt;
+    public static volatile int loopTicks;
+    public static volatile int logFailures;
+
     private Diag() {
     }
 
@@ -92,12 +97,29 @@ public final class Diag {
                     .append("s");
         }
         sb.append('\n');
-        if (nativeStats != null) {
-            sb.append("native 帧数=").append(nativeStats.length > 0 ? nativeStats[0] : -1)
-                    .append(" 错误=").append(nativeStats.length > 1 ? nativeStats[1] : -1)
-                    .append(" 丢帧=").append(nativeStats.length > 2 ? nativeStats[2] : -1)
-                    .append('\n');
+        /* 现取一次 native 统计：卡死发生在一秒内时，这里的数字才是真的；静态那份可能是上一会话残留 */
+        int[] live = null;
+        try {
+            live = UvcIsoc.stats();
+        } catch (Throwable ignored) {
         }
+        sb.append("native ctx ").append(live == null ? "已释放" : "存活");
+        int[] st = live != null ? live : nativeStats;
+        if (st != null) {
+            sb.append("  帧数=").append(st.length > 0 ? st[0] : -1)
+                    .append(" 错误=").append(st.length > 1 ? st[1] : -1)
+                    .append(" 丢帧=").append(st.length > 2 ? st[2] : -1)
+                    .append(" 在环=").append(st.length > 22 ? st[22] : -1)
+                    .append(" cap=").append(st.length > 47 ? st[47] : -1)
+                    .append(" 卡死信号=").append(st.length > 45 ? st[45] : -1)
+                    .append(" 回收=").append(st.length > 46 ? st[46] : -1)
+                    .append(" poll=").append(st.length > 48 ? st[48] : -1);
+        }
+        sb.append('\n');
+        long since = loopLastAt == 0 ? -1 : (SystemClock.elapsedRealtime() - loopLastAt);
+        sb.append("取流循环 ").append(since < 0 ? "未启动" : ("最后 " + since + "ms 前"))
+                .append("  tick=").append(loopTicks)
+                .append("  日志写入失败=").append(logFailures).append('\n');
         sb.append("native 最近错误 ").append(nativeError);
         return sb.toString();
     }
@@ -159,31 +181,51 @@ public final class Diag {
         if (ctx == null || message == null) {
             return;
         }
-        try {
-            File dir = ctx.getApplicationContext().getExternalFilesDir(null);
-            if (dir == null) {
-                return;
+        String line = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date())
+                + " " + message + "\n";
+        byte[] bytes = line.getBytes(StandardCharsets.UTF_8);
+        Context app = ctx.getApplicationContext();
+        if (!append(app, app.getExternalFilesDir(null), bytes)) {
+            /* 外部目录写不动（可能被存储状态影响）就退到内部目录，别再静默丢日志 */
+            if (!append(app, app.getFilesDir(), bytes)) {
+                logFailures++;
             }
+        }
+    }
+
+    private static boolean append(Context app, File dir, byte[] bytes) {
+        if (dir == null) {
+            return false;
+        }
+        try {
             File file = new File(dir, FILE);
             if (file.exists() && file.length() > MAX_SIZE) {
-                file.delete();
+                /* 轮转而不是整份删除：删掉会把上一轮现场一起弄丢 */
+                File old = new File(dir, FILE + ".1");
+                //noinspection ResultOfMethodCallIgnored
+                old.delete();
+                if (!file.renameTo(old)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    file.delete();
+                }
             }
-            String line = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date())
-                    + " " + message + "\n";
             try (FileOutputStream fos = new FileOutputStream(file, true)) {
-                fos.write(line.getBytes(StandardCharsets.UTF_8));
+                fos.write(bytes);
             }
-        } catch (Throwable ignored) {
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
     public static String read(Context ctx) {
         try {
-            File dir = ctx.getApplicationContext().getExternalFilesDir(null);
-            if (dir == null) {
-                return null;
+            Context app = ctx.getApplicationContext();
+            File dir = app.getExternalFilesDir(null);
+            File file = dir == null ? null : new File(dir, FILE);
+            if (file == null || !file.exists() || file.length() == 0) {
+                file = new File(app.getFilesDir(), FILE);
             }
-            File file = new File(dir, FILE);
             if (!file.exists() || file.length() == 0) {
                 return null;
             }

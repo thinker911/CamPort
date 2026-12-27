@@ -233,6 +233,8 @@ public final class UvcSession {
         restarts = 0;
         lastRestartFrames = 0;
         lastRestartAt = 0;
+        Diag.loopLastAt = 0;
+        Diag.loopTicks = 0;
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
         if (started <= 0) {
@@ -492,42 +494,44 @@ public final class UvcSession {
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
         long lastRestartCheck = SystemClock.elapsedRealtime();
+        /* 起步要等一个 EOF 对齐，首帧宽限 5 秒，避免看门狗在开流阶段就反复重启 */
+        long watchdogGraceUntil = SystemClock.elapsedRealtime() + 5000;
         int consecutiveErrors = 0;
         while (running && gen == SESSION_GEN.get()) {
             try {
                 int n = UvcIsoc.poll(buffer);
                 long now = SystemClock.elapsedRealtime();
+                Diag.loopLastAt = now;
                 /* 原生判定环已停止回收 → 流级重启。重启只在「流已经 2 秒没出帧」或
                    「上次重启后又真的出过 25 帧」时做，另有 2 秒冷却，不会变成无限重开 */
-                if (!bulkMode && now - lastRestartCheck >= 100) {
+                if (!bulkMode && now - lastRestartCheck >= 200) {
                     lastRestartCheck = now;
-                    int request = 0;
+                    int hint = 0;
                     try {
-                        request = UvcIsoc.clearRestart();
+                        hint = UvcIsoc.clearRestart();
                     } catch (Throwable ignored) {
                     }
-                    if (request > 0) {
-                        boolean dead = now - lastFrameAt >= 2000;
-                        boolean warmed = frames - lastRestartFrames >= 25;
-                        boolean cooled = now - lastRestartAt >= 2000;
-                        if ((dead || warmed) && cooled) {
-                            if (restartStream()) {
-                                lastRestartAt = now;
-                                lastRestartFrames = frames;
-                                lastFrameAt = now;
-                            } else {
-                                /* 重启失败也记时刻，别每 100ms 试一次 */
-                                lastRestartAt = now;
-                                Diag.log(context, "restart 失败，2s 后再试");
-                            }
-                        } else {
-                            Diag.log(context, "restart 跳过 dead=" + dead + " warmed=" + warmed
-                                    + " cooled=" + cooled + " frames=" + frames);
+                    boolean noFrame = now - lastFrameAt >= 3000;
+                    boolean inGrace = now < watchdogGraceUntil;
+                    boolean cooled = now - lastRestartAt >= 3000;
+                    /* 上次重启后真的恢复过几帧，才允许再重启；
+                       但如果重启后一帧都没回来，8 秒后再试一次，不留死路 */
+                    boolean recovered = restarts == 0 || frames - lastRestartFrames >= 5;
+                    boolean escalate = restarts > 0 && now - lastRestartAt >= 8000;
+                    if ((noFrame || hint > 0) && !inGrace && cooled && (recovered || escalate)) {
+                        lastRestartAt = now;
+                        boolean ok = restartStream();
+                        Diag.log(context, "watchdog restart " + (ok ? "ok" : "失败")
+                                + " hint=" + hint + " noFrame=" + noFrame + " frames=" + frames);
+                        if (ok) {
+                            lastRestartFrames = frames;
+                            lastFrameAt = now;
                         }
                     }
                 }
                 if (now - lastDiag >= 1000) {
                     lastDiag = now;
+                    Diag.loopTicks++;
                     int[] st = UvcIsoc.stats();
                     /* 只把统计交给诊断报告用，不参与取流逻辑 */
                     Diag.nativeStats = st;

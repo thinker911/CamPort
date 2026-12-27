@@ -494,11 +494,12 @@ public class MainActivity extends Activity {
                     int[] st = Diag.nativeStats;
                     int cap = st != null && st.length > 47 ? st[47] : 0;
                     int stall = st != null && st.length > 45 ? st[45] : 0;
-                    int rec = st != null && st.length > 46 ? st[46] : 0;
+                    int reaps = st != null && st.length > 46 ? st[46] : 0;
                     statLine2.setText("延迟 — · 丢帧 " + drops
                             + (cap > 0 ? " · 环 " + cap : "")
-                            + (stall > 0 || rec > 0 || session.restarts() > 0
-                            ? " · 自愈 " + stall + "/" + rec + "/" + session.restarts() : ""));
+                            + (stall > 0 || session.restarts() > 0
+                            ? " · 卡死 " + stall + " · 重启 " + session.restarts()
+                            : (reaps > 0 ? " · 回收 " + reaps : "")));
                 });
             }
 
