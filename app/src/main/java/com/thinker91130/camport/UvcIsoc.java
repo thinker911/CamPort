@@ -26,4 +26,7 @@ public final class UvcIsoc {
 
     /** 最近一次 usbfs ioctl 的错误（含 errno），供排查 */
     public static native String lastError();
+
+    /** 原生判定「排空重投也没救回来」，返回并清零重启请求；>0 表示需要流级重启 */
+    public static native int clearRestart();
 }

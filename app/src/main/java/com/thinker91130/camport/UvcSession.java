@@ -45,6 +45,15 @@ public final class UvcSession {
     private int gen;
     private volatile int urbs;
     private volatile boolean bulkMode;   /* 仅用于诊断行区分通路，不参与取流逻辑 */
+    /* 0.3.50：流级重启要用的开流参数（卡死自愈兜底时原样重投） */
+    private UsbEndpoint streamEp;
+    private int nativeFrameSize;
+    private int nativeMaxPayload;
+    private int nativePackets;
+    private int nativeBulkPayload;
+    private volatile int restarts;
+    private volatile int lastRestartFrames;
+    private volatile long lastRestartAt;
     private Thread worker;
     private volatile boolean running;
     private int width;
@@ -181,6 +190,7 @@ public final class UvcSession {
                     + streamIf.getAlternateSetting() + "）");
         }
         streamInterface = streamIf;
+        this.streamEp = streamEp;
         altZeroInterface = findAltZero(device, streamIf.getId());
         Diag.log(context, "claim ok id=" + streamIf.getId() + " alt="
                 + streamIf.getAlternateSetting());
@@ -207,6 +217,10 @@ public final class UvcSession {
         int packets = bulk ? 0 : 16;
         this.urbs = urbs;
         this.bulkMode = bulk;
+        this.nativeFrameSize = frameSize;
+        this.nativeMaxPayload = maxPayload;
+        this.nativePackets = packets;
+        this.nativeBulkPayload = bulk ? negotiatedPayload : 0;
         gen = SESSION_GEN.incrementAndGet();
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
@@ -421,15 +435,77 @@ public final class UvcSession {
         return a != null && i < a.length ? a[i] : -1;
     }
 
+    /**
+     * 0.3.50 兜底：原生侧「排空重投」也救不回来时，把等时端点退回 alt0 再切回 alt1，
+     * 然后按原参数重投 URB —— 只重启流，不重建整个会话、不闪屏。
+     */
+    private boolean restartStream() {
+        UsbDeviceConnection conn = connection;
+        UsbEndpoint ep = streamEp;
+        if (conn == null || streamInterface == null || ep == null) {
+            return false;
+        }
+        try {
+            UvcIsoc.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (altZeroInterface != null) {
+                conn.setInterface(altZeroInterface);
+            }
+            if (!conn.setInterface(streamInterface)) {
+                Diag.log(context, "restart: setInterface alt 失败");
+                return false;
+            }
+            int started = UvcIsoc.start(conn.getFileDescriptor(), ep.getAddress(),
+                    nativeMaxPayload, nativeFrameSize, urbs, nativePackets,
+                    nativeBulkPayload, bulkMode);
+            if (started <= 0) {
+                Diag.log(context, "restart: native 开流失败（" + started + "）");
+                return false;
+            }
+            restarts++;
+            Diag.log(context, "restart #" + restarts + " ok urbs=" + started);
+            return true;
+        } catch (Throwable t) {
+            Diag.log(context, "restart 异常 " + t);
+            return false;
+        }
+    }
+
     private void loop(int frameSize) {
         byte[] buffer = new byte[frameSize];
         int frames = 0;
         long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
+        long lastRestartCheck = SystemClock.elapsedRealtime();
         while (running && gen == SESSION_GEN.get()) {
             int n = UvcIsoc.poll(buffer);
             long now = SystemClock.elapsedRealtime();
+            /* 原生判定环已彻底停止回收 → 走一次流级重启；
+               只在这之后真正出过 25 帧才允许下一次重启，避免变成「一直在重开」 */
+            if (!bulkMode && now - lastRestartCheck >= 100) {
+                lastRestartCheck = now;
+                int request = 0;
+                try {
+                    request = UvcIsoc.clearRestart();
+                } catch (Throwable ignored) {
+                }
+                if (request > 0) {
+                    boolean warmed = frames - lastRestartFrames >= 25;
+                    boolean cooled = now - lastRestartAt >= 3000;
+                    if (warmed && cooled) {
+                        if (restartStream()) {
+                            lastRestartAt = now;
+                            lastRestartFrames = frames;
+                        }
+                    } else {
+                        Diag.log(context, "restart 跳过 warmed=" + warmed
+                                + " cooled=" + cooled + " frames=" + frames);
+                    }
+                }
+            }
             if (now - lastDiag >= 1000) {
                 lastDiag = now;
                 int[] st = UvcIsoc.stats();
@@ -454,7 +530,13 @@ public final class UvcSession {
                         + " ring=" + at(st, 22) + "x" + at(st, 23) + "p"
                         + " subErr=" + at(st, 24) + " resub=" + at(st, 27)
                         + " park=" + at(st, 28) + " gap=" + at(st, 31)
-                        + " pad=" + at(st, 32))));
+                        + " pad=" + at(st, 32)
+                        + " errno P" + at(st, 34) + "/I" + at(st, 35) + "/T" + at(st, 36)
+                        + "/EP" + at(st, 37) + "/OV" + at(st, 38) + "/X" + at(st, 39)
+                        + "/O" + at(st, 40) + " last=" + at(st, 41)
+                        + " urbSt=" + at(st, 42) + "/" + at(st, 43)
+                        + " cap=" + at(st, 47) + " stall=" + at(st, 45)
+                        + " rec=" + at(st, 46) + " rst=" + restarts)));
             }
             if (n <= 0) {
                 SystemClock.sleep(2);

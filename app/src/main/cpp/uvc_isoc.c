@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/usbdevice_fs.h>
 
@@ -87,6 +88,24 @@ typedef struct {
     int gapFill;             /* 因 iso 包报错补零的字节数 */
     int padFrames;           /* 帧尾不满、补黑后照样发布的帧数 */
     long long padBytes;
+    /* 0.3.49-errdiag：iso 包错误按内核 errno 分类（status 是负值 errno） */
+    int ieProto;             /* -EPROTO(71) */
+    int ieIlseq;             /* -EILSEQ(84) */
+    int ieTime;              /* -ETIME(62) */
+    int iePipe;              /* -EPIPE(32) */
+    int ieOverflow;          /* -EOVERFLOW(75) */
+    int ieExdev2;            /* -EXDEV(18) */
+    int ieOther;
+    int ieLast;              /* 最近一次 iso 包 status 原值（负 errno） */
+    int urbStCnt;            /* URB 整体 status!=0 的次数 */
+    int urbStLast;           /* 最近一次 URB status */
+    /* 0.3.50：环上限 + 卡死自愈 */
+    int urbCap;              /* 在环 URB 上限（实测稳定值，超过会给控制器塞爆周期表） */
+    long long lastReapMs;    /* 最近一次成功回收到 URB 的时刻 */
+    int recyclePending;      /* 已经排空重投过一次，等它是否恢复 */
+    int stalls;              /* 判定为「环停止回收」的次数 */
+    int recycles;            /* 排空重投次数 */
+    int needRestart;         /* 排空重投也救不回来，交给 Java 做流级重启 */
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -585,14 +604,24 @@ static int submit_one(uvc_t *c, struct usbdevfs_urb *u, int idx) {
     return 0;
 }
 
-/* 把 parked 的 URB 全部补回环里；一遇到 ENOMEM 就停手，下一轮再试。
-   0.3.23 原来是「提交失败 → errors++ → URB 永久丢失」，环只会越跑越小。 */
+/* 单调时钟毫秒，只给卡死判定用 */
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000LL + (long long) (ts.tv_nsec / 1000000);
+}
+
+/* 把 parked 的 URB 补回环里，但**最多补到 urbCap 只**。
+   实测把这颗内窥镜的在环 URB 推过 16 只（32×16 包 = 64ms 周期预算）后，
+   主机控制器会直接停掉该端点的周期调度（帧数冻结、park=0、零传输错误），
+   所以这里宁可空着也不越界；一遇到 ENOMEM 就停手，下一轮再试。 */
 static int refill_ring(uvc_t *c) {
     int ok = 0;
     if (c->parked == NULL) {
         return 0;
     }
-    for (int i = 0; i < c->numUrbs; i++) {
+    int inFlight = c->numUrbs - c->parkedCount;
+    for (int i = 0; i < c->numUrbs && inFlight < c->urbCap; i++) {
         if (!c->parked[i]) {
             continue;
         }
@@ -601,13 +630,42 @@ static int refill_ring(uvc_t *c) {
         }
         if (submit_one(c, c->urbs[i], i) == 0) {
             ok++;
+            inFlight++;
         } else {
-            usleep(200);
+            usleep(1000);
             break;
         }
     }
     c->urbsReal = c->numUrbs - c->parkedCount;
     return ok;
+}
+
+/* 整环排空后重投：主机控制器不再回收时，把在环 URB 全撤下、排空完成队列，再按上限投一批。
+   不重开流，画面只是短暂停一帧。 */
+static void recycle_ring(uvc_t *c) {
+    for (int i = 0; i < c->numUrbs; i++) {
+        if (c->urbs[i] != NULL && !c->parked[i]) {
+            ioctl(c->fd, USBDEVFS_DISCARDURB, c->urbs[i]);
+        }
+    }
+    struct usbdevfs_urb *u = NULL;
+    int guard = 0;
+    while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
+        int idx = urb_index(c, u);
+        if (idx >= 0 && !c->parked[idx]) {
+            c->parked[idx] = 1;
+            c->parkedCount++;
+        }
+        if (++guard > c->numUrbs * 2) {
+            break;
+        }
+    }
+    c->recycles++;
+    refill_ring(c);
+    c->lastReapMs = now_ms();
+    c->recyclePending = 1;
+    LOGI("recycle ring #%d: inflight=%d parked=%d", c->recycles,
+         c->numUrbs - c->parkedCount, c->parkedCount);
 }
 
 static void *uvc_thread(void *arg) {
@@ -635,14 +693,28 @@ static void *uvc_thread(void *arg) {
             int idx = urb_index(c, u);
             if (u->status != 0) {
                 c->errors++;
+                c->urbStCnt++;
+                c->urbStLast = u->status;
             } else if (u->type == USBDEVFS_URB_TYPE_ISO) {
                 for (int i = 0; i < u->number_of_packets; i++) {
                     if (u->iso_frame_desc[i].status != 0) {
+                        int st = u->iso_frame_desc[i].status;
+                        int code = st < 0 ? -st : st;
                         c->pktErr++;
-                        if (u->iso_frame_desc[i].status == -EXDEV) {
+                        c->ieLast = st;
+                        if (st == -EXDEV) {
                             c->pktErrExdev++;
+                            c->ieExdev2++;
                         } else {
                             c->pktErrOther++;
+                            switch (code) {
+                                case EPROTO:    c->ieProto++; break;
+                                case EILSEQ:    c->ieIlseq++; break;
+                                case ETIME:     c->ieTime++; break;
+                                case EPIPE:     c->iePipe++; break;
+                                case EOVERFLOW: c->ieOverflow++; break;
+                                default:        c->ieOther++; break;
+                            }
                         }
                         feed_gap(c, c->maxPacket);
                         continue;
@@ -683,6 +755,27 @@ static void *uvc_thread(void *arg) {
             refill_ring(c);
         } else {
             c->urbsReal = c->numUrbs;
+        }
+        if (progress) {
+            c->lastReapMs = now_ms();
+            c->recyclePending = 0;
+        } else if (!c->bulk) {
+            /* 300ms 一只都不回收、环里还有 URB：判定为「环停止回收」（实测表现为帧数冻结、
+               park=0、零传输错误），先排空重投；重投后再 700ms 仍无回收才请 Java 流级重启 */
+            long long t = now_ms();
+            int inFlight = c->numUrbs - c->parkedCount;
+            long long quiet = t - c->lastReapMs;
+            if (inFlight > 0 && quiet >= 300) {
+                if (!c->recyclePending) {
+                    c->stalls++;
+                    recycle_ring(c);
+                } else if (quiet >= 700) {
+                    c->needRestart = 1;
+                    c->recyclePending = 0;
+                    c->lastReapMs = t;
+                    LOGI("ring still dead after recycle, ask java restart (stalls=%d)", c->stalls);
+                }
+            }
         }
         if (!progress) {
             usleep((useconds_t) idleUs);
@@ -761,6 +854,13 @@ static int alloc_and_submit(uvc_t *c, int packets, int numUrbs) {
         }
         c->urbs[i] = u;
         c->buffers[i] = buf;
+        /* 0.3.50：开流时也只投到 urbCap，剩余的挂 parked 等取流线程按需补，
+           避免一上来就把整圈 32 只塞进控制器的周期表（那正是卡死触发点） */
+        if (submitted >= c->urbCap) {
+            c->parked[i] = 1;
+            c->parkedCount++;
+            continue;
+        }
         if (ioctl(c->fd, USBDEVFS_SUBMITURB, u) != 0) {
             /* 0.3.47：投失败不再 break 丢 URB，先挂 parked 继续试后面的；
                循环里 refill_ring 会一直补，环能自己长回来 */
@@ -836,6 +936,9 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     /* 等时靠启动时等一个 EOF 对齐；批量也走同一规则（用 payload 的 EOF 位定帧边界） */
     c->aligned = 0;
     c->strictEof = c->bulk ? 0 : 1;
+    /* 等时环上限：实测 16 只 × 16 包（≈32ms 覆盖）稳定，推过 16 只控制器就停调度 */
+    c->urbCap = c->bulk ? numUrbs : (numUrbs > 16 ? 16 : numUrbs);
+    c->lastReapMs = now_ms();
     c->pending = (unsigned char *) malloc((size_t) frameCap);
     c->ready = (unsigned char *) malloc((size_t) frameCap);
     if (c->pending == NULL || c->ready == NULL) {
@@ -896,6 +999,9 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
     }
     c->threadStarted = 1;
     g_ctx = c;
+    /* 阶梯提交时的 ENOMEM 只要最终开流成功就不是当前错误，清掉避免报告一直显示旧 errno；
+       运行中再次提交失败会重新 set_error */
+    g_lastError[0] = '\0';
     LOGI("started ep=0x%02x packet=%d urbs=%d packets=%d bulk=%d attempts=%d",
          ep, maxPacket, submitted, c->packets, c->bulk, attempts);
     return submitted;
@@ -923,7 +1029,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[34] = {0};
+    jint values[48] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -968,9 +1074,24 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[28] = g_ctx->parkedCount;
         values[31] = g_ctx->gapFill;
         values[32] = g_ctx->padFrames;
+        /* 0.3.49-errdiag：iso 错误 errno 分类 */
+        values[34] = g_ctx->ieProto;
+        values[35] = g_ctx->ieIlseq;
+        values[36] = g_ctx->ieTime;
+        values[37] = g_ctx->iePipe;
+        values[38] = g_ctx->ieOverflow;
+        values[39] = g_ctx->ieExdev2;
+        values[40] = g_ctx->ieOther;
+        values[41] = g_ctx->ieLast;
+        values[42] = g_ctx->urbStCnt;
+        values[43] = g_ctx->urbStLast;
+        values[44] = g_ctx->needRestart;      /* Java 读它决定是否流级重启（读完清零） */
+        values[45] = g_ctx->stalls;
+        values[46] = g_ctx->recycles;
+        values[47] = g_ctx->urbCap;
     }
-    jintArray arr = (*env)->NewIntArray(env, 34);
-    (*env)->SetIntArrayRegion(env, arr, 0, 34, values);
+    jintArray arr = (*env)->NewIntArray(env, 44);
+    (*env)->SetIntArrayRegion(env, arr, 0, 44, values);
     return arr;
 }
 
@@ -994,4 +1115,17 @@ Java_com_thinker91130_camport_UvcIsoc_stop(JNIEnv *env, jclass clz) {
     g_ctx = NULL;
     LOGI("stopping, frames=%d errors=%d drops=%d", c->frames, c->errors, c->drops);
     release_ctx(c);
+}
+
+/* 0.3.50：Java 重启流之前先把 needRestart 消费掉，避免重启完又被同一个标志再触发一次 */
+JNIEXPORT jint JNICALL
+Java_com_thinker91130_camport_UvcIsoc_clearRestart(JNIEnv *env, jclass clz) {
+    (void) env;
+    (void) clz;
+    if (g_ctx == NULL) {
+        return 0;
+    }
+    int v = g_ctx->needRestart;
+    g_ctx->needRestart = 0;
+    return v;
 }

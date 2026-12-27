@@ -19,8 +19,8 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
-        versionCode = 51
-        versionName = "0.3.47"
+        versionCode = 56
+        versionName = "0.3.50"
     }
 
     signingConfigs {
