@@ -640,32 +640,58 @@ static int refill_ring(uvc_t *c) {
     return ok;
 }
 
-/* 整环排空后重投：主机控制器不再回收时，把在环 URB 全撤下、排空完成队列，再按上限投一批。
-   不重开流，画面只是短暂停一帧。 */
+/* 整环排空后重投：主机控制器不再回收时，把在环 URB 全撤下、收齐完成队列，再按上限投一批。
+   DISCARDURB 是异步的 —— 撤下的 URB 必须真的从完成队列回来才能重新提交，
+   所以这里带 200ms 超时循环 drain；收不回来就别假装成功，直接升级给 Java 流级重启
+   （stop 会 join 原生线程并彻底释放所有 URB，比在环里空转可靠）。 */
 static void recycle_ring(uvc_t *c) {
+    int inflight = c->numUrbs - c->parkedCount;
+    if (inflight <= 0) {
+        c->lastReapMs = now_ms();
+        c->recyclePending = 1;
+        return;
+    }
     for (int i = 0; i < c->numUrbs; i++) {
         if (c->urbs[i] != NULL && !c->parked[i]) {
             ioctl(c->fd, USBDEVFS_DISCARDURB, c->urbs[i]);
         }
     }
-    struct usbdevfs_urb *u = NULL;
-    int guard = 0;
-    while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
-        int idx = urb_index(c, u);
-        if (idx >= 0 && !c->parked[idx]) {
-            c->parked[idx] = 1;
-            c->parkedCount++;
+    int recovered = 0;
+    long long deadline = now_ms() + 200;
+    while (recovered < inflight && now_ms() < deadline) {
+        int got = 0;
+        struct usbdevfs_urb *u = NULL;
+        while (ioctl(c->fd, USBDEVFS_REAPURBNDELAY, &u) == 0 && u != NULL) {
+            int idx = urb_index(c, u);
+            if (idx >= 0 && !c->parked[idx]) {
+                c->parked[idx] = 1;
+                c->parkedCount++;
+                recovered++;
+            }
+            got++;
+            if (got > c->numUrbs) {
+                break;
+            }
         }
-        if (++guard > c->numUrbs * 2) {
-            break;
+        if (recovered < inflight) {
+            usleep(200);
         }
     }
     c->recycles++;
-    refill_ring(c);
     c->lastReapMs = now_ms();
+    if (recovered < inflight) {
+        /* 有 URB 撤不回来：环已经不可信，别重投（会把还在内核手里的 URB 顶成 EBUSY），
+           直接把重启请求交给 Java；Java 那边不再有「必须出过 25 帧」的门槛 */
+        c->needRestart = 1;
+        c->recyclePending = 0;
+        LOGI("recycle #%d: only %d/%d urb recovered -> ask restart", c->recycles,
+             recovered, inflight);
+        return;
+    }
+    refill_ring(c);
     c->recyclePending = 1;
-    LOGI("recycle ring #%d: inflight=%d parked=%d", c->recycles,
-         c->numUrbs - c->parkedCount, c->parkedCount);
+    LOGI("recycle ring #%d: recovered=%d inflight=%d parked=%d", c->recycles,
+         recovered, c->numUrbs - c->parkedCount, c->parkedCount);
 }
 
 static void *uvc_thread(void *arg) {
@@ -765,7 +791,7 @@ static void *uvc_thread(void *arg) {
             long long t = now_ms();
             int inFlight = c->numUrbs - c->parkedCount;
             long long quiet = t - c->lastReapMs;
-            if (inFlight > 0 && quiet >= 300) {
+            if (c->needRestart == 0 && inFlight > 0 && quiet >= 300) {
                 if (!c->recyclePending) {
                     c->stalls++;
                     recycle_ring(c);

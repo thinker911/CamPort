@@ -66,6 +66,11 @@ public final class UvcSession {
         this.listener = listener;
     }
 
+    /** 本次会话已做过的流级重启次数，供状态行显示 */
+    public int restarts() {
+        return restarts;
+    }
+
     public int width() {
         return width;
     }
@@ -222,6 +227,12 @@ public final class UvcSession {
         this.nativePackets = packets;
         this.nativeBulkPayload = bulk ? negotiatedPayload : 0;
         gen = SESSION_GEN.incrementAndGet();
+        /* 新会话：清掉上一次的 native 统计与重启计数，诊断报告不再串味 */
+        Diag.nativeStats = null;
+        Diag.nativeError = "—";
+        restarts = 0;
+        lastRestartFrames = 0;
+        lastRestartAt = 0;
         int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
                 maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
         if (started <= 0) {
@@ -476,86 +487,109 @@ public final class UvcSession {
     private void loop(int frameSize) {
         byte[] buffer = new byte[frameSize];
         int frames = 0;
+        long lastFrameAt = SystemClock.elapsedRealtime();
         long lastDiag = SystemClock.elapsedRealtime();
         long windowStart = SystemClock.elapsedRealtime();
         int windowFrames = 0;
         long lastRestartCheck = SystemClock.elapsedRealtime();
+        int consecutiveErrors = 0;
         while (running && gen == SESSION_GEN.get()) {
-            int n = UvcIsoc.poll(buffer);
-            long now = SystemClock.elapsedRealtime();
-            /* 原生判定环已彻底停止回收 → 走一次流级重启；
-               只在这之后真正出过 25 帧才允许下一次重启，避免变成「一直在重开」 */
-            if (!bulkMode && now - lastRestartCheck >= 100) {
-                lastRestartCheck = now;
-                int request = 0;
-                try {
-                    request = UvcIsoc.clearRestart();
-                } catch (Throwable ignored) {
-                }
-                if (request > 0) {
-                    boolean warmed = frames - lastRestartFrames >= 25;
-                    boolean cooled = now - lastRestartAt >= 3000;
-                    if (warmed && cooled) {
-                        if (restartStream()) {
-                            lastRestartAt = now;
-                            lastRestartFrames = frames;
+            try {
+                int n = UvcIsoc.poll(buffer);
+                long now = SystemClock.elapsedRealtime();
+                /* 原生判定环已停止回收 → 流级重启。重启只在「流已经 2 秒没出帧」或
+                   「上次重启后又真的出过 25 帧」时做，另有 2 秒冷却，不会变成无限重开 */
+                if (!bulkMode && now - lastRestartCheck >= 100) {
+                    lastRestartCheck = now;
+                    int request = 0;
+                    try {
+                        request = UvcIsoc.clearRestart();
+                    } catch (Throwable ignored) {
+                    }
+                    if (request > 0) {
+                        boolean dead = now - lastFrameAt >= 2000;
+                        boolean warmed = frames - lastRestartFrames >= 25;
+                        boolean cooled = now - lastRestartAt >= 2000;
+                        if ((dead || warmed) && cooled) {
+                            if (restartStream()) {
+                                lastRestartAt = now;
+                                lastRestartFrames = frames;
+                                lastFrameAt = now;
+                            } else {
+                                /* 重启失败也记时刻，别每 100ms 试一次 */
+                                lastRestartAt = now;
+                                Diag.log(context, "restart 失败，2s 后再试");
+                            }
+                        } else {
+                            Diag.log(context, "restart 跳过 dead=" + dead + " warmed=" + warmed
+                                    + " cooled=" + cooled + " frames=" + frames);
                         }
-                    } else {
-                        Diag.log(context, "restart 跳过 warmed=" + warmed
-                                + " cooled=" + cooled + " frames=" + frames);
                     }
                 }
-            }
-            if (now - lastDiag >= 1000) {
-                lastDiag = now;
-                int[] st = UvcIsoc.stats();
-                /* 只把统计交给诊断报告用，不参与取流逻辑 */
-                Diag.nativeStats = st;
-                try {
-                    String err = UvcIsoc.lastError();
-                    Diag.nativeError = err == null || err.isEmpty() ? "—" : err;
-                } catch (Throwable ignored) {
+                if (now - lastDiag >= 1000) {
+                    lastDiag = now;
+                    int[] st = UvcIsoc.stats();
+                    /* 只把统计交给诊断报告用，不参与取流逻辑 */
+                    Diag.nativeStats = st;
+                    try {
+                        String err = UvcIsoc.lastError();
+                        Diag.nativeError = err == null || err.isEmpty() ? "—" : err;
+                    } catch (Throwable ignored) {
+                    }
+                    Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
+                            + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
+                            + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
+                            + " resync=" + at(st, 6) + " hdr=" + at(st, 7)
+                            + (bulkMode ? (" stride=" + at(st, 9) + " off=" + at(st, 10)
+                            + " score=" + at(st, 11) + " cand=" + Integer.toHexString(at(st, 12))
+                            + " tail=" + at(st, 21))
+                            : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " eof=" + at(st, 15)
+                            + " fidTog=" + at(st, 16) + " short=" + at(st, 17)
+                            + " shortAvg=" + at(st, 18) + " pktErrX=" + at(st, 19)
+                            + " pktErrO=" + at(st, 20)
+                            + " ring=" + at(st, 22) + "x" + at(st, 23) + "p"
+                            + " subErr=" + at(st, 24) + " resub=" + at(st, 27)
+                            + " park=" + at(st, 28) + " gap=" + at(st, 31)
+                            + " pad=" + at(st, 32)
+                            + " errno P" + at(st, 34) + "/I" + at(st, 35) + "/T" + at(st, 36)
+                            + "/EP" + at(st, 37) + "/OV" + at(st, 38) + "/X" + at(st, 39)
+                            + "/O" + at(st, 40) + " last=" + at(st, 41)
+                            + " urbSt=" + at(st, 42) + "/" + at(st, 43)
+                            + " cap=" + at(st, 47) + " stall=" + at(st, 45)
+                            + " rec=" + at(st, 46) + " rst=" + restarts)));
                 }
-                Diag.log(context, "stat frames=" + frames + " " + width + "x" + height + " urbs=" + urbs
-                        + " native=" + at(st, 0) + " errors=" + at(st, 1) + " drops=" + at(st, 2)
-                        + " pktErr=" + at(st, 3) + " xfer=" + at(st, 4) + "/" + at(st, 5)
-                        + " resync=" + at(st, 6) + " hdr=" + at(st, 7)
-                        + (bulkMode ? (" stride=" + at(st, 9) + " off=" + at(st, 10)
-                        + " score=" + at(st, 11) + " cand=" + Integer.toHexString(at(st, 12))
-                        + " tail=" + at(st, 21))
-                        : (" pkts=" + at(st, 13) + " empty=" + at(st, 14) + " eof=" + at(st, 15)
-                        + " fidTog=" + at(st, 16) + " short=" + at(st, 17)
-                        + " shortAvg=" + at(st, 18) + " pktErrX=" + at(st, 19)
-                        + " pktErrO=" + at(st, 20)
-                        + " ring=" + at(st, 22) + "x" + at(st, 23) + "p"
-                        + " subErr=" + at(st, 24) + " resub=" + at(st, 27)
-                        + " park=" + at(st, 28) + " gap=" + at(st, 31)
-                        + " pad=" + at(st, 32)
-                        + " errno P" + at(st, 34) + "/I" + at(st, 35) + "/T" + at(st, 36)
-                        + "/EP" + at(st, 37) + "/OV" + at(st, 38) + "/X" + at(st, 39)
-                        + "/O" + at(st, 40) + " last=" + at(st, 41)
-                        + " urbSt=" + at(st, 42) + "/" + at(st, 43)
-                        + " cap=" + at(st, 47) + " stall=" + at(st, 45)
-                        + " rec=" + at(st, 46) + " rst=" + restarts)));
-            }
-            if (n <= 0) {
-                SystemClock.sleep(2);
-                continue;
-            }
-            if (frames == 0) {
-                Diag.log(context, "first frame bytes=" + n);
-            }
-            frames++;
-            windowFrames++;
-            listener.onFrame(buffer, n, width, height);
+                if (n <= 0) {
+                    SystemClock.sleep(2);
+                    continue;
+                }
+                consecutiveErrors = 0;
+                if (frames == 0) {
+                    Diag.log(context, "first frame bytes=" + n);
+                }
+                frames++;
+                windowFrames++;
+                lastFrameAt = now;
+                listener.onFrame(buffer, n, width, height);
 
-            if (now - windowStart >= 500) {
-                float fps = windowFrames * 1000f / (now - windowStart);
-                int[] stats = UvcIsoc.stats();
-                int drops = stats != null && stats.length > 2 ? stats[2] : 0;
-                listener.onStats(fps, frames, drops);
-                windowStart = now;
-                windowFrames = 0;
+                if (now - windowStart >= 500) {
+                    float fps = windowFrames * 1000f / (now - windowStart);
+                    int[] stats = UvcIsoc.stats();
+                    int drops = stats != null && stats.length > 2 ? stats[2] : 0;
+                    listener.onStats(fps, frames, drops);
+                    windowStart = now;
+                    windowFrames = 0;
+                }
+            } catch (Throwable t) {
+                /* 渲染/回调侧抛异常不再静默杀死取流线程：记下来、退避，连续太多次才放弃 */
+                consecutiveErrors++;
+                if (consecutiveErrors <= 3 || consecutiveErrors % 50 == 0) {
+                    Diag.log(context, "取流线程异常 #" + consecutiveErrors + " " + t);
+                }
+                if (consecutiveErrors >= 50) {
+                    Diag.log(context, "取流线程连续异常，放弃本轮取流");
+                    break;
+                }
+                SystemClock.sleep(100);
             }
         }
     }

@@ -489,7 +489,16 @@ public class MainActivity extends Activity {
                     }
                     statLine1.setText(String.format(java.util.Locale.US, "%.1f FPS · %d×%d",
                             fps, session.width(), session.height()));
-                    statLine2.setText("延迟 — · 丢帧 " + drops);
+                    /* 把自愈计数直接摆在屏幕上：卡住时截屏就能判定是「环排空重投救回来」
+                       还是「走到了流级重启」，不用等日志 */
+                    int[] st = Diag.nativeStats;
+                    int cap = st != null && st.length > 47 ? st[47] : 0;
+                    int stall = st != null && st.length > 45 ? st[45] : 0;
+                    int rec = st != null && st.length > 46 ? st[46] : 0;
+                    statLine2.setText("延迟 — · 丢帧 " + drops
+                            + (cap > 0 ? " · 环 " + cap : "")
+                            + (stall > 0 || rec > 0 || session.restarts() > 0
+                            ? " · 自愈 " + stall + "/" + rec + "/" + session.restarts() : ""));
                 });
             }
 
