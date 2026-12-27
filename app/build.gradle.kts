@@ -19,8 +19,8 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
-        versionCode = 65
-        versionName = "0.3.59"
+        versionCode = 71
+        versionName = "0.3.64"
     }
 
     signingConfigs {
@@ -61,5 +61,11 @@ android {
     buildFeatures {
         buildConfig = true
     }
+}
+
+dependencies {
+    /* 成熟 UVC 取流栈（libuvc/libusb 预编译，arm64-v8a + armeabi-v7a）。
+       仅 UVC 摄像头/内窥镜通路使用；采集卡 bulk 仍走自研 JNI。 */
+    implementation("org.uvccamera:lib:0.0.13")
 }
 

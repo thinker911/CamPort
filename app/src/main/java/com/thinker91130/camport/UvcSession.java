@@ -16,17 +16,9 @@ import java.util.List;
  * UVC 会话：解析描述符 → 选格式与帧 → claim + probe/commit + setInterface → native 投 URB → 攒帧回调。
  * 接口的 claim / setInterface 走 Java（force claim 才能顶掉内核驱动），native 只负责 URB 收发。
  */
-public final class UvcSession {
+public final class UvcSession implements CamSource {
 
     private static final String TAG = "CamPortUvc";
-
-    public interface Listener {
-        void onFrame(byte[] data, int length, int width, int height);
-
-        void onStats(float fps, int frames, int drops);
-
-        void onState(String message);
-    }
 
     public static final class Failure extends Exception {
         Failure(String message) {
@@ -36,7 +28,7 @@ public final class UvcSession {
 
     private final Context context;
     private final DeviceScanner.Dev target;
-    private final Listener listener;
+    private final CamSource.Listener listener;
     /** 当前使用的 USB 设备；USB 复位重枚举后按设备名从 UsbManager 重新取对象 */
     private volatile UsbDevice usbDevice;
 
@@ -72,7 +64,7 @@ public final class UvcSession {
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
-    public UvcSession(Context context, DeviceScanner.Dev target, Listener listener) {
+    public UvcSession(Context context, DeviceScanner.Dev target, CamSource.Listener listener) {
         this.context = context.getApplicationContext();
         this.target = target;
         this.listener = listener;
@@ -250,7 +242,8 @@ public final class UvcSession {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
 
-        int urbs = bulk ? 24 : 32;
+        /* 0.3.60：等时 URB 池只给 16 只（32 只会把主控调度卡死，实测 0 帧）；环靠每只 16 包加深 */
+        int urbs = bulk ? 24 : 16;
         int packets = bulk ? 0 : 16;
         this.urbs = urbs;
         this.bulkMode = bulk;
@@ -488,18 +481,12 @@ public final class UvcSession {
             }
         }
 
-        /* 自动：多数摄像头的 defaultInterval 合法；但这颗 349c:411 的默认 666667(15fps)
-           不在仅有的 30/5 离散表中，直接 commit 后设备实际节奏异常。非法时按间隔就近选。 */
+        /* 自动：用设备声明的默认帧间隔，即使它不在离散表里也照原样提交。
+           这颗 349c:411 的默认 666667(15fps) 才是它真正兑现的节奏；0.3.58 起改成
+           “非法就就近回退到 30fps”，结果模组填不满 30fps 周期表，空包过半、
+           补投全报 ENOMEM、环从 16 只塌到 3 只 —— 这是 0.3.58~0.3.60 卡和花屏的起点。
+           要 30fps 请在设置里手动选，别让它成为默认。 */
         if (frame.defaultInterval > 0) {
-            if (frame.intervals.isEmpty() || containsInterval(frame.intervals, frame.defaultInterval)) {
-                return frame.defaultInterval;
-            }
-            int fallback = closestByInterval(frame.intervals, frame.defaultInterval);
-            if (fallback > 0) {
-                Diag.log(context, "默认帧间隔 " + frame.defaultInterval
-                        + " 不在离散表 " + frame.intervals + "，回退到 " + fallback);
-                return fallback;
-            }
             return frame.defaultInterval;
         }
         int longest = 0;
@@ -670,6 +657,7 @@ public final class UvcSession {
         /* 0.3.59：实测码率（KB/s）与上一秒的累计字节，用来区分“设备少发”和“本地漏采” */
         int lastDataKB = -1;
         long lastRateAt = SystemClock.elapsedRealtime();
+        boolean zeroLogged = false;
         while (running && gen == SESSION_GEN.get()) {
             try {
                 int n = UvcIsoc.poll(buffer);
@@ -723,6 +711,15 @@ public final class UvcSession {
                             + " hdrB=" + at(st, 46))));
                 }
                 if (n <= 0) {
+                    /* 0.3.60：开流 3 秒仍零帧就写一行，省得下次拿到报告还要猜是不是没数据 */
+                    if (frames == 0 && !zeroLogged && now - windowStart >= 3000) {
+                        zeroLogged = true;
+                        int[] zs = UvcIsoc.stats();
+                        Diag.log(context, "零帧 3s：native ctx="
+                                + (zs != null ? "活" : "空") + " 在环=" + at(zs, 22) + "x"
+                                + at(zs, 23) + "p 空包=" + at(zs, 14) + " 错误=" + at(zs, 1)
+                                + " 数据KB=" + at(zs, 44));
+                    }
                     SystemClock.sleep(2);
                     continue;
                 }

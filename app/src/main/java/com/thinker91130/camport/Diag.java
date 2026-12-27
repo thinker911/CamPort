@@ -128,7 +128,8 @@ public final class Diag {
             if (perUrb > 0) {
                 sb.append('x').append(perUrb).append('p');
             }
-            sb.append(" 短帧=").append(st.length > 17 ? st[17] : -1)
+            sb.append(" 环深=").append(st.length > 48 ? st[48] : -1).append("uf")
+                    .append(" 短帧=").append(st.length > 17 ? st[17] : -1)
                     .append(" 数据包=").append(st.length > 13 ? st[13] : -1)
                     .append(" 空包=").append(st.length > 14 ? st[14] : -1)
                     .append(" EOF=").append(st.length > 15 ? st[15] : -1)
@@ -138,6 +139,7 @@ public final class Diag {
                     .append(" 可疑头=").append(st.length > 46 ? st[46] : -1)
                     .append(" 补投失败=").append(st.length > 27 ? st[27] : -1)
                     .append(" 停放=").append(st.length > 28 ? st[28] : -1)
+                    .append(" 坏帧弃=").append(st.length > 49 ? st[49] : -1)
                     .append(" 重连=").append(autoReopens);
         }
         sb.append('\n');

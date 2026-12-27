@@ -48,7 +48,7 @@ public class MainActivity extends Activity {
     private GLSurfaceView surface;
     private RotateArcView rotateArc;
     private YuvRenderer renderer;
-    private UvcSession session;
+    private CamSource session;
     private String sessionDevice;
 
     private long lastStartAt;
@@ -283,7 +283,7 @@ public class MainActivity extends Activity {
 
     /** 手动 USB 设备复位 + 重新枚举：画面卡死/零帧时不用弯腰拔线 */
     private void manualReconnect() {
-        UvcSession s = session;
+        CamSource s = session;
         if (s == null) {
             hint("还没连接设备");
             return;
@@ -466,7 +466,7 @@ public class MainActivity extends Activity {
         sessionDevice = dev.device.getDeviceName();
         applyViewPrefs();
 
-        session = new UvcSession(this, dev, new UvcSession.Listener() {
+        CamSource.Listener listener = new CamSource.Listener() {
             @Override
             public void onFrame(byte[] data, int length, int width, int height) {
                 YuvRenderer r = renderer;
@@ -515,7 +515,14 @@ public class MainActivity extends Activity {
             public void onState(String message) {
                 runOnUiThread(() -> hint(message));
             }
-        });
+        };
+
+        /* 采集卡 bulk 通路保持自研实现不动；UVC 摄像头/内窥镜改用成熟 libuvc 栈。 */
+        if (dev.kind == DeviceScanner.Kind.CAPTURE) {
+            session = new UvcSession(this, dev, listener);
+        } else {
+            session = new UvcLibSession(this, dev, listener);
+        }
 
         try {
             session.start();
@@ -528,7 +535,7 @@ public class MainActivity extends Activity {
                 Diag.snapshotSession(true, dev.label, kindLabel(dev), session.width(),
                         session.height(), session.state(), startAttempts);
             }
-        } catch (UvcSession.Failure failure) {
+        } catch (Exception failure) {
             String reason = failure.getMessage();
             stopSession();
             startAttempts++;

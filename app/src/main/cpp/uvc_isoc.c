@@ -89,6 +89,8 @@ typedef struct {
     int gapFill;             /* 因 iso 包报错补零的字节数 */
     int padFrames;           /* 帧尾不满、补黑后照样发布的帧数 */
     long long padBytes;
+    int frameBad;            /* 0.3.63：当前帧是否出现过 iso 错误包 / UVC 头 ERR / 非法头 */
+    int corruptDrop;         /* 因传输错误且不完整而丢弃（不上屏）的帧数 */
     /* 0.3.49-errdiag：iso 包错误按内核 errno 分类（status 是负值 errno） */
     int ieProto;             /* -EPROTO(71) */
     int ieIlseq;             /* -EILSEQ(84) */
@@ -162,8 +164,34 @@ static void push_bytes(uvc_t *c, const unsigned char *p, int n) {
     }
 }
 
-/* 一个 payload（已剥头）到达：负责 FID 换帧检测与 EOF 收尾 */
-static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid, int eof) {
+/* YUY2 补黑：偶数位是 Y=0，奇数位是 U/V=128（中性色度）。
+   直接 memset(0) 会把色度也写成 0，缺数据的宏块被解成刺眼的亮绿条。 */
+static void fill_black_yuy2(uvc_t *c, int from, int miss) {
+    for (int i = 0; i < miss; i++) {
+        int pos = from + i;
+        c->pending[pos] = (pos & 1) ? (unsigned char) 0x80 : (unsigned char) 0x00;
+    }
+}
+
+/* 丢弃当前残帧时统一记账：宁可停在上一张完整帧，也不把错位/缺块画成花屏。 */
+static void drop_partial(uvc_t *c, int corrupt) {
+    if (c->pendingLen > 0) {
+        c->fillSum += (unsigned long long) c->pendingLen;
+        c->fillCnt++;
+        c->shortCnt++;
+        c->shortSum += (long long) (c->frameCap - c->pendingLen);
+    }
+    c->drops++;
+    if (corrupt) {
+        c->corruptDrop++;
+    }
+    c->pendingLen = 0;
+}
+
+/* 一个 payload（已剥头）到达：负责 FID 换帧检测与 EOF 收尾。
+   payloadBad=该 payload 自身带 UVC ERR 位或非法头；iso 包级错误由取流线程置 frameBad。 */
+static void accept_payload(uvc_t *c, const unsigned char *data, int len,
+                           int fid, int eof, int payloadBad) {
     if (!c->aligned) {
         /* 起点未对齐：只等某个 payload 的 EOF 出现，之后从帧首开始收 */
         if (eof) {
@@ -171,29 +199,31 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
             c->hasFid = 1;
             c->lastFid = fid;
             c->pendingLen = 0;
+            c->frameBad = 0;
         }
         return;
     }
 
     if (c->hasFid && fid != c->lastFid && c->pendingLen > 0) {
-        /* FID 翻转意味着新帧开始。0.3.58：已收到 2/3 以上的尾部缺帧补黑发布，
-           不再把大部分好数据直接丢掉；太短才丢弃并重新对齐。 */
+        /* FID 翻转意味着新帧开始。旧帧只有在“没检测到传输错误”且收到 2/3 以上时
+           才补黑发布；一旦本帧丢过 iso 包/带 ERR 位，字节流已经错位，补尾也修不好
+           中间的行偏移，直接丢弃，画面停在上一张完整帧，避免绿条和斜移花屏。 */
         c->fidTog++;
-        if (!c->bulk && c->pendingLen * 3 >= c->frameCap * 2) {
+        int oldBad = c->frameBad;
+        if (!c->bulk && !oldBad && c->pendingLen * 3 >= c->frameCap * 2) {
             int miss = c->frameCap - c->pendingLen;
-            memset(c->pending + c->pendingLen, 0, (size_t) miss);
+            fill_black_yuy2(c, c->pendingLen, miss);
             c->pendingLen = c->frameCap;
             c->padFrames++;
             c->padBytes += miss;
             publish_frame(c);
         } else {
-            c->drops++;
-            if (c->pendingLen > 0) {
-                c->fillSum += (unsigned long long) c->pendingLen;
-                c->fillCnt++;
-            }
-            c->pendingLen = 0;
+            drop_partial(c, oldBad);
         }
+        /* 当前 payload 属于新帧，它自身的错误标记不能算到旧帧头上 */
+        c->frameBad = payloadBad;
+    } else {
+        c->frameBad |= payloadBad;
     }
     c->hasFid = 1;
     c->lastFid = fid;
@@ -202,29 +232,28 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
 
     if (eof) {
         c->eofSeen++;
+        int bad = c->frameBad;
         if (c->pendingLen == c->frameCap) {
+            /* 长度正好说明没有整段丢失，几何对齐是对的；即使个别 payload 带 ERR，
+               也只是局部宏块瑕疵，照常发布。 */
             publish_frame(c);
-        } else if (!c->bulk && c->pendingLen > 0
+        } else if (!c->bulk && !bad && c->pendingLen > 0
                    && (long long) c->pendingLen * 3 >= (long long) c->frameCap * 2) {
-            /* 0.3.47：帧内丢包让帧尾凑不满时不再整帧扔掉，缺口补黑照常发布。
-               数据是行主序的，缺的都在帧尾，观感上是底部一条黑边，而不是整屏卡住。 */
+            /* 无包错误却差少量尾字节（设备正常短收尾）：补中性黑，底部一条黑边。 */
             int miss = c->frameCap - c->pendingLen;
-            memset(c->pending + c->pendingLen, 0, (size_t) miss);
+            fill_black_yuy2(c, c->pendingLen, miss);
             c->pendingLen = c->frameCap;
             c->padFrames++;
             c->padBytes += miss;
             publish_frame(c);
         } else if (c->pendingLen > 0) {
-            /* 字节数差太多说明中途丢了包：整帧丢弃，宁可不刷新也不要画出错位画面 */
-            c->fillSum += (unsigned long long) c->pendingLen;
-            c->fillCnt++;
-            c->shortCnt++;
-            c->shortSum += (long long) (c->frameCap - c->pendingLen);
-            c->drops++;
-            c->pendingLen = 0;
+            /* 差太多，或中途确实丢过包：整帧丢弃，不画错位画面 */
+            drop_partial(c, bad);
         }
+        c->frameBad = 0;
     } else if (!c->strictEof && c->pendingLen >= c->frameCap) {
         publish_frame(c);
+        c->frameBad = 0;
     }
 }
 
@@ -250,11 +279,14 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
         return;
     }
     int rawHl = data[0];
+    int payloadBad = 0;
     if (rawHl < 2 || rawHl > 12 || rawHl > len) {
         c->hdrBad++;
+        payloadBad = 1;
     }
     if (data[1] & 0x40) {
         c->hdrErr++;
+        payloadBad = 1;
     }
     int fid = 0;
     int eof = 0;
@@ -262,7 +294,7 @@ static void feed(uvc_t *c, const unsigned char *data, int len) {
     if (hl <= 0) {
         return;
     }
-    accept_payload(c, data + hl, len - hl, fid, eof);
+    accept_payload(c, data + hl, len - hl, fid, eof, payloadBad);
 }
 
 /* 批量：一颗 payload 在端点上的总长是固定的（实测 125,760 = 15,720 × 8，
@@ -621,8 +653,11 @@ static int submit_one(uvc_t *c, struct usbdevfs_urb *u, int idx) {
 }
 
 /* 把 parked 的 URB 全部补回环里；一遇到 ENOMEM 就停手，下一轮再试。
-   0.3.23 原来是「提交失败 → errors++ → URB 永久丢失」，环只会越跑越小。 */
+   0.3.23 原来是「提交失败 → errors++ → URB 永久丢失」，环只会越跑越小。
+   0.3.61：失败后按指数退避，别让补投在 ENOMEM 上空转成千次/秒（实测 15 秒刷了
+   1.4 万次补投，把取流线程的 CPU 全吃掉，环却一只都没补回来）。 */
 static int refill_ring(uvc_t *c) {
+    static int fails = 0;
     int ok = 0;
     if (c->parked == NULL) {
         return 0;
@@ -637,9 +672,15 @@ static int refill_ring(uvc_t *c) {
         if (submit_one(c, c->urbs[i], i) == 0) {
             ok++;
         } else {
-            usleep(200);
+            if (fails < 6) {
+                fails++;
+            }
+            usleep((useconds_t) (500u << (fails - 1 > 4 ? 4 : fails - 1)));
             break;
         }
+    }
+    if (ok > 0) {
+        fails = 0;
     }
     c->urbsReal = c->numUrbs - c->parkedCount;
     return ok;
@@ -693,6 +734,9 @@ static void *uvc_thread(void *arg) {
                         int code = st < 0 ? -st : st;
                         c->pktErr++;
                         c->ieLast = st;
+                        /* 0.3.63：丢包会让帧内字节出现空洞、行偏移，标记当前帧损坏，
+                           拼帧层据此丢弃残帧而不是补绿条上屏 */
+                        c->frameBad = 1;
                         if (st == -EXDEV) {
                             c->pktErrExdev++;
                             c->ieExdev2++;
@@ -923,11 +967,11 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         }
     }
 
-    /* 0.3.56：开局档位顺序按真机实测调整。同机同线下稳定 30fps、零丢帧的一次是
-       16 只 × 8 包（≈16ms 覆盖、单只 buffer 更小，内核更容易分配）；而 16 包大 URB
-       在内存碎片/周期表紧张时常常只投进 5~6 只，环覆盖不足导致整帧短缺被丢。
-       因此先用 8 包 + 满 URB 池，再向 16/4/2/32 包退让。投不进的 URB 仍挂 parked，
-       由取流线程按 0.3.49 的简单节奏持续补回，不做环上限和拆档重投。 */
+    /* 0.3.60：真机对照结论（同一台手机、同一根线）：
+       URB 池 32 只时，环转完约 7 圈（0.2s）后再没有任何 URB 完成回调，帧数恒为 0
+       —— 0.3.56 与 0.3.59 都是这个形态；URB 池 16 只则能稳定出流（0.3.57/0.3.58）。
+       所以 URB 数固定 16 只，靠加大每只 URB 的包数来加深环覆盖：
+       首档 16 包/只 = 2ms/只 → 32ms 覆盖；不满 3/4 视为没投够，退到 8 包/只（16ms）。 */
     int attempts = 0;
     int submitted = 0;
     int packetsTry[5];
@@ -939,22 +983,44 @@ Java_com_thinker91130_camport_UvcIsoc_start(JNIEnv *env, jclass clz,
         memcpy(packetsTry, bp, sizeof(bp));
         memcpy(urbsTry, bn, sizeof(bn));
     } else {
-        int halfP = packets / 2 > 0 ? packets / 2 : 1;
-        int quarterP = packets / 4 > 0 ? packets / 4 : 1;
-        /* 0.3.59：首档 32 只 URB × 8 包 = 32ms 覆盖（0.3.57 的 16ms 太浅，
-           取流线程被 UI 抢占 16ms 环就空了，丢的正好是下一帧的帧头）。
-           只有这一档完全提交失败时才向 16 包 / 4 包 / 2 包 / 32 包退让。 */
-        int ip[5] = {halfP, packets, quarterP, 2, packets * 2};
-        int in[5] = {numUrbs, numUrbs / 2, numUrbs / 4, numUrbs / 4, 16};
-        memcpy(packetsTry, ip, sizeof(ip));
-        memcpy(urbsTry, in, sizeof(in));
+        /* 0.3.62：不再按顺序试档。真机数据表明「内核这条端点最多能挂多少包」是浮动的
+           （同一份代码 0.3.60 时 16×32p 全进，0.3.61 时只进 2 只），所以开流前
+           直接把 8/16/32 包各实测一遍，按实际拿到的环深（已投 URB × 每只包数）取最大。
+           环深按「微帧数」算：每 1 包 = 125us，640x480 一帧 614400 字节 ≈ 200 微帧 = 25ms，
+           环深不够就是一帧永远拼不完整 —— 不是带宽问题，是覆盖时长问题。 */
+        int candP[3] = {8, 16, 32};
+        int bestP = 8;
+        int bestCov = -1;
+        for (int k = 0; k < 3; k++) {
+            int s = alloc_and_submit(c, candP[k], 16);
+            int cov = (s > 0 ? s : 0) * candP[k];
+            LOGI("probe %dx%dp submitted=%d coverage=%duf", 16, candP[k], s, cov);
+            if (cov > bestCov) {
+                bestCov = cov;
+                bestP = candP[k];
+            }
+            free_urbs(c);
+            free(c->urbs);
+            free(c->buffers);
+            free(c->parked);
+            c->parked = NULL;
+            c->urbs = NULL;
+            c->buffers = NULL;
+        }
+        LOGI("ring chosen 16x%dp coverage=%duf", bestP, bestCov);
+        attempts = 3;
+        submitted = alloc_and_submit(c, bestP, 16);
     }
-    for (int i = 0; i < 5 && submitted <= 0; i++) {
-        int p = packetsTry[i] > 0 ? packetsTry[i] : 1;
-        int n = urbsTry[i] > 0 ? urbsTry[i] : 1;
-        attempts++;
-        submitted = alloc_and_submit(c, p, n);
-        if (submitted <= 0) {
+    if (c->bulk) {
+        for (int i = 0; i < 5; i++) {
+            if (packetsTry[i] <= 0 || urbsTry[i] <= 0) {
+                break;
+            }
+            attempts++;
+            submitted = alloc_and_submit(c, packetsTry[i], urbsTry[i]);
+            if (submitted > 0) {
+                break;
+            }
             free_urbs(c);
             free(c->urbs);
             free(c->buffers);
@@ -1010,7 +1076,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[48] = {0};
+    jint values[50] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -1075,9 +1141,13 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
                      ? (jint) ((g_ctx->fillSum / (unsigned long long) g_ctx->fillCnt) * 100ULL
                                / (unsigned long long) g_ctx->frameCap)
                      : 0;
+        /* 0.3.62：环深（微帧数）。每 1 包 = 125us，640x480 一帧 614400 字节 ≈ 200 微帧；
+           环深不够 200 就意味着这一帧永远拼不完整，报告里一眼能看出来 */
+        values[48] = g_ctx->numUrbs * g_ctx->packets;
+        values[49] = g_ctx->corruptDrop;
     }
-    jintArray arr = (*env)->NewIntArray(env, 48);
-    (*env)->SetIntArrayRegion(env, arr, 0, 48, values);
+    jintArray arr = (*env)->NewIntArray(env, 50);
+    (*env)->SetIntArrayRegion(env, arr, 0, 50, values);
     return arr;
 }
 
