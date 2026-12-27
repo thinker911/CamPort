@@ -98,6 +98,10 @@ typedef struct {
     int ieLast;              /* 最近一次 iso 包 status 原值（负 errno） */
     int urbStCnt;            /* URB 整体 status!=0 的次数 */
     int urbStLast;           /* 最近一次 URB status */
+    /* 0.3.58：实际收到的字节总量(KiB)、UVC 头 ERR 位、可疑/非法头长度 */
+    unsigned long long dataBytes;
+    int hdrErr;
+    int hdrBad;
 } uvc_t;
 
 static uvc_t *g_ctx = NULL;
@@ -163,10 +167,20 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
     }
 
     if (c->hasFid && fid != c->lastFid && c->pendingLen > 0) {
-        /* FID 变了但上一帧没收满：残帧丢弃 */
+        /* FID 翻转意味着新帧开始。0.3.58：已收到 2/3 以上的尾部缺帧补黑发布，
+           不再把大部分好数据直接丢掉；太短才丢弃并重新对齐。 */
         c->fidTog++;
-        c->drops++;
-        c->pendingLen = 0;
+        if (!c->bulk && c->pendingLen * 3 >= c->frameCap * 2) {
+            int miss = c->frameCap - c->pendingLen;
+            memset(c->pending + c->pendingLen, 0, (size_t) miss);
+            c->pendingLen = c->frameCap;
+            c->padFrames++;
+            c->padBytes += miss;
+            publish_frame(c);
+        } else {
+            c->drops++;
+            c->pendingLen = 0;
+        }
     }
     c->hasFid = 1;
     c->lastFid = fid;
@@ -199,7 +213,7 @@ static void accept_payload(uvc_t *c, const unsigned char *data, int len, int fid
     }
 }
 
-/* 解析 2..12 字节的 payload header */
+/* 解析 2..12 字节的 payload header；非法长度时按最小 2 字节兜底，保持旧行为。 */
 static int parse_header(const unsigned char *p, int len, int *fid, int *eof) {
     if (len < 2) {
         return 0;
@@ -214,8 +228,19 @@ static int parse_header(const unsigned char *p, int len, int *fid, int *eof) {
     return hl;
 }
 
-/* 等时：每个 iso 包自带 header */
+/* 等时：每个 iso 包通常是一条 UVC payload；统计头错误位和明显非法头长度。 */
 static void feed(uvc_t *c, const unsigned char *data, int len) {
+    if (len < 2) {
+        c->hdrBad++;
+        return;
+    }
+    int rawHl = data[0];
+    if (rawHl < 2 || rawHl > 12 || rawHl > len) {
+        c->hdrBad++;
+    }
+    if (data[1] & 0x40) {
+        c->hdrErr++;
+    }
     int fid = 0;
     int eof = 0;
     int hl = parse_header(data, len, &fid, &eof);
@@ -548,22 +573,6 @@ static void reset_urb(uvc_t *c, struct usbdevfs_urb *u) {
     }
 }
 
-/* 0.3.47：iso 包报错（数据其实丢了）时按一个包的长度补零，
-   保证后面的行不会整体上移 —— 只在帧中间补，帧首的错包补了反而会错位 */
-static void feed_gap(uvc_t *c, int len) {
-    if (c->bulk || !c->aligned || len <= 0) {
-        return;
-    }
-    if (c->pendingLen <= 0 || c->pendingLen >= c->frameCap) {
-        return;
-    }
-    int room = c->frameCap - c->pendingLen;
-    int n = len < room ? len : room;
-    memset(c->pending + c->pendingLen, 0, (size_t) n);
-    c->pendingLen += n;
-    c->gapFill += n;
-}
-
 /* 找到这只 URB 在环里的下标（补投时要标记它是否已回到环里） */
 static int urb_index(uvc_t *c, struct usbdevfs_urb *u) {
     if (c->urbs == NULL) {
@@ -669,7 +678,8 @@ static void *uvc_thread(void *arg) {
                                 default:        c->ieOther++; break;
                             }
                         }
-                        feed_gap(c, c->maxPacket);
+                        /* 0.3.58：错误包实际丢失长度未知，不再按 maxPacket 盲目补零；
+                           交给 FID/EOF 与 2/3 残帧策略重新对齐，避免补多后冲乱帧尾。 */
                         continue;
                     }
                     int actual = (int) u->iso_frame_desc[i].actual_length;
@@ -678,6 +688,7 @@ static void *uvc_thread(void *arg) {
                         continue;
                     }
                     c->isoPkts++;
+                    c->dataBytes += (unsigned long long) actual;
                     /* Android 的 usbdevfs_iso_packet_desc 没有 offset 字段，按等长包推算 */
                     int offset = i * c->maxPacket;
                     if (offset + actual > (int) u->buffer_length) {
@@ -969,7 +980,7 @@ Java_com_thinker91130_camport_UvcIsoc_poll(JNIEnv *env, jclass clz, jbyteArray o
 JNIEXPORT jintArray JNICALL
 Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
     (void) clz;
-    jint values[44] = {0};
+    jint values[48] = {0};
     if (g_ctx != NULL) {
         values[0] = g_ctx->frames;
         values[1] = g_ctx->errors;
@@ -1025,9 +1036,13 @@ Java_com_thinker91130_camport_UvcIsoc_stats(JNIEnv *env, jclass clz) {
         values[41] = g_ctx->ieLast;
         values[42] = g_ctx->urbStCnt;
         values[43] = g_ctx->urbStLast;
+        /* 0.3.58：累计接收 KiB（32 位也可连续计数很久）、UVC 头错误位/可疑头 */
+        values[44] = (jint) (g_ctx->dataBytes / 1024ULL);
+        values[45] = g_ctx->hdrErr;
+        values[46] = g_ctx->hdrBad;
     }
-    jintArray arr = (*env)->NewIntArray(env, 44);
-    (*env)->SetIntArrayRegion(env, arr, 0, 44, values);
+    jintArray arr = (*env)->NewIntArray(env, 48);
+    (*env)->SetIntArrayRegion(env, arr, 0, 48, values);
     return arr;
 }
 

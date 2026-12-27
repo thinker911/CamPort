@@ -161,10 +161,17 @@ public class SettingsActivity extends Activity {
         LinearLayout card = card();
 
         String fps = Prefs.getString(this, Prefs.FPS, "auto");
-        int fpsIndex = "15".equals(fps) ? 1 : "30".equals(fps) ? 2 : "60".equals(fps) ? 3 : 0;
-        addSegmentRow(card, "帧速率", new String[]{"自动", "15", "30", "60"}, fpsIndex,
-                index -> Prefs.setString(this, Prefs.FPS, index == 1 ? "15" : index == 2 ? "30"
-                        : index == 3 ? "60" : "auto"), false);
+        /* 0.3.58：这颗摄像头只有 5/30 两个离散档位；旧版“15”在就近选择下实际落到 5fps。 */
+        int fpsIndex = "5".equals(fps) || "15".equals(fps) ? 1 : "30".equals(fps) ? 2 : 0;
+        addSegmentRow(card, "帧速率", new String[]{"自动", "5", "30"}, fpsIndex,
+                index -> Prefs.setString(this, Prefs.FPS, index == 1 ? "5"
+                        : index == 2 ? "30" : "auto"), false);
+
+        String resolution = Prefs.getString(this, Prefs.RESOLUTION, "auto");
+        int resolutionIndex = "low".equals(resolution) ? 1 : 0;
+        addSegmentRow(card, "分辨率", new String[]{"自动", "流畅 320"}, resolutionIndex,
+                index -> Prefs.setString(this, Prefs.RESOLUTION,
+                        index == 1 ? "low" : "auto"), true);
 
         String format = Prefs.getString(this, Prefs.FORMAT, "auto");
         int formatIndex = "YUY2".equalsIgnoreCase(format) ? 1

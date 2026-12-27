@@ -10,6 +10,8 @@ import android.hardware.usb.UsbManager;
 import android.os.SystemClock;
 import android.util.Log;
 
+import java.util.List;
+
 /**
  * UVC 会话：解析描述符 → 选格式与帧 → claim + probe/commit + setInterface → native 投 URB → 攒帧回调。
  * 接口的 claim / setInterface 走 Java（force claim 才能顶掉内核驱动），native 只负责 URB 收发。
@@ -211,7 +213,10 @@ public final class UvcSession {
         int frameSize = width * height * 2;
 
         Diag.log(context, "pick format=" + format.index + (format.mjpeg ? " MJPEG" : " YUY2")
-                + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval);
+                + " frame=" + frame.index + " " + width + "x" + height + " interval=" + interval
+                + " default=" + frame.defaultInterval + " intervals=" + frame.intervals
+                + " resPref=" + Prefs.getString(context, Prefs.RESOLUTION, "auto")
+                + " fpsPref=" + Prefs.getString(context, Prefs.FPS, "auto"));
         Diag.banner(context, width, height,
                 (bulk ? "bulk" : "isoc") + " interval=" + interval);
         Diag.markStreamStart(width, height);
@@ -449,7 +454,8 @@ public final class UvcSession {
     private UvcDescriptors.Frame pickFrame(UvcDescriptors.Format format, boolean bulk) {
         UvcDescriptors.Frame best = null;
         int bestScore = Integer.MAX_VALUE;
-        long targetArea = bulk ? 1920L * 1080L : 640L * 480L;
+        boolean lowRes = !bulk && "low".equals(Prefs.getString(context, Prefs.RESOLUTION, "auto"));
+        long targetArea = bulk ? 1920L * 1080L : lowRes ? 320L * 240L : 640L * 480L;
         long maxArea = bulk ? 1920L * 1080L : 1280L * 720L;
         for (UvcDescriptors.Frame f : format.frames) {
             long area = (long) f.width * f.height;
@@ -465,7 +471,7 @@ public final class UvcSession {
         return best;
     }
 
-    /** 帧间隔：自动用设备默认；指定帧率时挑最接近的可用档位 */
+    /** 帧间隔：优先用户指定；自动时使用合法默认值，固件默认值不在离散表时就近回退。 */
     private int pickInterval(UvcDescriptors.Frame frame) {
         String want = Prefs.getString(context, Prefs.FPS, "auto");
         int targetFps = 0;
@@ -475,26 +481,24 @@ public final class UvcSession {
             targetFps = 0;
         }
         if (targetFps > 0 && !frame.intervals.isEmpty()) {
-            int best = -1;
-            int bestDiff = Integer.MAX_VALUE;
-            for (int interval : frame.intervals) {
-                if (interval <= 0) {
-                    continue;
-                }
-                int fps = (int) Math.round(10000000.0 / interval);
-                int diff = Math.abs(fps - targetFps);
-                if (diff < bestDiff) {
-                    bestDiff = diff;
-                    best = interval;
-                }
-            }
+            int best = closestByFps(frame.intervals, targetFps);
             if (best > 0) {
                 return best;
             }
         }
-        /* 自动：用设备声明的默认帧间隔。拉到最高帧率会把等时带宽打满，
-           内核开始丢 iso 包（pktErr 飙升），画面就会卡和花 */
+
+        /* 自动：多数摄像头的 defaultInterval 合法；但这颗 349c:411 的默认 666667(15fps)
+           不在仅有的 30/5 离散表中，直接 commit 后设备实际节奏异常。非法时按间隔就近选。 */
         if (frame.defaultInterval > 0) {
+            if (frame.intervals.isEmpty() || containsInterval(frame.intervals, frame.defaultInterval)) {
+                return frame.defaultInterval;
+            }
+            int fallback = closestByInterval(frame.intervals, frame.defaultInterval);
+            if (fallback > 0) {
+                Diag.log(context, "默认帧间隔 " + frame.defaultInterval
+                        + " 不在离散表 " + frame.intervals + "，回退到 " + fallback);
+                return fallback;
+            }
             return frame.defaultInterval;
         }
         int longest = 0;
@@ -504,6 +508,48 @@ public final class UvcSession {
             }
         }
         return longest > 0 ? longest : 333333;
+    }
+
+    private static boolean containsInterval(List<Integer> intervals, int target) {
+        for (int value : intervals) {
+            if (Math.abs(value - target) <= 2000) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int closestByInterval(List<Integer> intervals, int target) {
+        int best = -1;
+        long bestDiff = Long.MAX_VALUE;
+        for (int value : intervals) {
+            if (value <= 0) {
+                continue;
+            }
+            long diff = Math.abs((long) value - target);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = value;
+            }
+        }
+        return best;
+    }
+
+    private static int closestByFps(List<Integer> intervals, int targetFps) {
+        int best = -1;
+        int bestDiff = Integer.MAX_VALUE;
+        for (int interval : intervals) {
+            if (interval <= 0) {
+                continue;
+            }
+            int fps = (int) Math.round(10000000.0 / interval);
+            int diff = Math.abs(fps - targetFps);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = interval;
+            }
+        }
+        return best;
     }
 
     /** UVC probe/commit，结构 26 字节（UVC 1.0/1.1 到 dwMaxPayloadTransferSize）。 */
@@ -658,7 +704,9 @@ public final class UvcSession {
                             + " errno P" + at(st, 34) + "/I" + at(st, 35) + "/T" + at(st, 36)
                             + "/EP" + at(st, 37) + "/OV" + at(st, 38) + "/X" + at(st, 39)
                             + "/O" + at(st, 40) + " last=" + at(st, 41)
-                            + " urbSt=" + at(st, 42) + "/" + at(st, 43))));
+                            + " urbSt=" + at(st, 42) + "/" + at(st, 43)
+                            + " dataKB=" + at(st, 44) + " hdrE=" + at(st, 45)
+                            + " hdrB=" + at(st, 46))));
                 }
                 if (n <= 0) {
                     SystemClock.sleep(2);

@@ -9,7 +9,8 @@ public final class Prefs {
     private static final String FILE = "camport";
 
     public static final String ORIENTATION = "orientation";   // 0 自动 1 竖屏 2 横屏
-    public static final String FPS = "fps";                   // 15 30 60
+    public static final String FPS = "fps";                   // auto / 5 / 30（旧值可能为 15/60）
+    public static final String RESOLUTION = "resolution";     // auto / low
     public static final String FORMAT = "format";             // MJPEG YUY2
     public static final String RECORD = "record";
     public static final String MIRROR = "mirror";

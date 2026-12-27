@@ -133,6 +133,9 @@ public final class Diag {
                     .append(" 空包=").append(st.length > 14 ? st[14] : -1)
                     .append(" EOF=").append(st.length > 15 ? st[15] : -1)
                     .append(" FID跳变=").append(st.length > 16 ? st[16] : -1)
+                    .append(" 数据KB=").append(st.length > 44 ? st[44] : -1)
+                    .append(" 头错=").append(st.length > 45 ? st[45] : -1)
+                    .append(" 可疑头=").append(st.length > 46 ? st[46] : -1)
                     .append(" 补投失败=").append(st.length > 27 ? st[27] : -1)
                     .append(" 停放=").append(st.length > 28 ? st[28] : -1)
                     .append(" 重连=").append(autoReopens);
