@@ -42,16 +42,18 @@ public final class MediaSink {
     /** 存一张 YUY2 帧（已按当前旋转角摆正）。 */
     public static String saveJpeg(Context ctx, byte[] yuy2, int length, int width, int height,
                                   int rotation) {
-        return saveJpeg(ctx, yuy2, length, width, height, rotation, false);
+        return saveJpeg(ctx, yuy2, length, width, height, rotation, false, false);
     }
 
     /**
      * 存一张 YUY2 帧。
      *
      * @param flipVertical CPU/YuvImage 行序与 GL 预览纹理方向不一致时，在编码前按行翻转。
+     * @param mirrorHorizontal 匹配预览的水平镜像（如内窥镜自动镜像）。
      */
     public static String saveJpeg(Context ctx, byte[] yuy2, int length, int width, int height,
-                                  int rotation, boolean flipVertical) {
+                                  int rotation, boolean flipVertical,
+                                  boolean mirrorHorizontal) {
         String name = "CamPort_" + stamp() + ".jpg";
         try {
             if (flipVertical) {
@@ -63,7 +65,7 @@ public final class MediaSink {
 
             byte[] out;
             int turn = ((rotation % 360) + 360) % 360;
-            if (turn == 0) {
+            if (turn == 0 && !mirrorHorizontal) {
                 out = jpg.toByteArray();
             } else {
                 Bitmap src = BitmapFactory.decodeByteArray(jpg.toByteArray(), 0, jpg.size());
@@ -71,7 +73,13 @@ public final class MediaSink {
                     return null;
                 }
                 Matrix m = new Matrix();
-                m.postRotate(turn);
+                /* 镜像作用在原始帧坐标，旋转仍在最后，与预览“先纹理翻转、再几何旋转”一致。 */
+                if (mirrorHorizontal) {
+                    m.postScale(-1f, 1f);
+                }
+                if (turn != 0) {
+                    m.postRotate(turn);
+                }
                 Bitmap dst = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
                 ByteArrayOutputStream again = new ByteArrayOutputStream(length / 4);
                 dst.compress(Bitmap.CompressFormat.JPEG, 92, again);

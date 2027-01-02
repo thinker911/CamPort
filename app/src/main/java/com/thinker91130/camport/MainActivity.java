@@ -60,6 +60,9 @@ public class MainActivity extends Activity {
     private long bootAt;
     private int startAttempts;
     private int currentRotation = 0;
+    /** 预览镜像状态：拍照/录像需要复用，避免成品与所见不一致。 */
+    private volatile boolean previewMirrorH;
+    private volatile boolean previewMirrorV;
 
     /** 拍照：置位后由下一帧取走并落盘 */
     private volatile boolean photoWanted;
@@ -99,6 +102,8 @@ public class MainActivity extends Activity {
             v = Prefs.getBool(this, Prefs.MIRROR_V, false);
         }
         renderer.setMirror(h, v);
+        previewMirrorH = h;
+        previewMirrorV = v;
     }
     private String runningSignature;
     private boolean cameraPrompted;
@@ -360,7 +365,8 @@ public class MainActivity extends Activity {
         }
         Recorder rec = new Recorder();
         try {
-            rec.start(this, session.width(), session.height(), 30, currentRotation, true);
+            rec.start(this, session.width(), session.height(), 30, currentRotation,
+                    !previewMirrorV, previewMirrorH);
         } catch (Throwable t) {
             hint("录像启动失败：" + (t.getMessage() == null ? "编码器不可用" : t.getMessage()));
             return;
@@ -513,9 +519,9 @@ public class MainActivity extends Activity {
                     final int fh = height;
                     final int rot = currentRotation;
                     photoPool.execute(() -> {
-                        /* 预览经 GL 纹理坐标显示；YuvImage 按 CPU 行序编码，落盘前补纵向翻转。 */
+                        /* 落盘匹配 GL 预览：基线纵向补偿，并复用用户/自动镜像开关。 */
                         String saved = MediaSink.saveJpeg(MainActivity.this, copy, len, fw, fh,
-                                rot, true);
+                                rot, !previewMirrorV, previewMirrorH);
                         runOnUiThread(() -> hint(saved == null
                                 ? "保存失败，检查存储权限"
                                 : "已保存 " + saved));

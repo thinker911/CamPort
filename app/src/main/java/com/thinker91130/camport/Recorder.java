@@ -39,6 +39,7 @@ public final class Recorder {
     private int width;
     private int height;
     private boolean flipVertical;
+    private boolean mirrorHorizontal;
     private byte[] nv12;
     private long startUs;
     private long lastPtsUs;
@@ -56,15 +57,16 @@ public final class Recorder {
     }
 
     public void start(Context ctx, int w, int h, int fps, int rotation) throws Exception {
-        start(ctx, w, h, fps, rotation, false);
+        start(ctx, w, h, fps, rotation, false, false);
     }
 
     public void start(Context ctx, int w, int h, int fps, int rotation,
-                      boolean outputVerticalFlip) throws Exception {
+                      boolean outputVerticalFlip, boolean outputHorizontalMirror) throws Exception {
         appContext = ctx.getApplicationContext();
         width = w & ~1;
         height = h & ~1;
         flipVertical = outputVerticalFlip;
+        mirrorHorizontal = outputHorizontalMirror;
         nv12 = new byte[width * height * 3 / 2];
         name = "CamPort_" + MediaSink.stamp() + ".mp4";
         int rate = Math.max(10, Math.min(30, fps));
@@ -350,9 +352,17 @@ public final class Recorder {
             int sourceY = flipVertical ? h - 1 - y : y;
             int base = sourceY * rowBytes;
             for (int x = 0; x < w; x += 2) {
-                int p = base + x * 2;
-                nv12[idx++] = s[p];
-                nv12[idx++] = s[p + 2];
+                int p = mirrorHorizontal
+                        ? base + (w - 2 - x) * 2
+                        : base + x * 2;
+                if (mirrorHorizontal) {
+                    /* 镜像后输出左像素来自源宏块的第二个 Y。 */
+                    nv12[idx++] = s[p + 2];
+                    nv12[idx++] = s[p];
+                } else {
+                    nv12[idx++] = s[p];
+                    nv12[idx++] = s[p + 2];
+                }
             }
         }
         int uv = ySize;
@@ -362,10 +372,13 @@ public final class Recorder {
             int sourceChromaY = flipVertical ? h - 1 - y : y;
             int base = sourceChromaY * rowBytes;
             for (int x = 0; x < w; x += 2) {
-                int p = base + x * 2;
+                int p = mirrorHorizontal
+                        ? base + (w - 2 - x) * 2
+                        : base + x * 2;
                 if (uv + 2 > nv12.length) {
                     return true;
                 }
+                /* 水平镜像只交换像素位置，不交换 U/V 色度通道。 */
                 nv12[uv++] = s[p + 1];
                 nv12[uv++] = s[p + 3];
             }
