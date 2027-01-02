@@ -39,11 +39,24 @@ public final class MediaSink {
         return new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
     }
 
-    /** 存一张 YUY2 帧（已按当前旋转角摆正） */
+    /** 存一张 YUY2 帧（已按当前旋转角摆正）。 */
     public static String saveJpeg(Context ctx, byte[] yuy2, int length, int width, int height,
                                   int rotation) {
+        return saveJpeg(ctx, yuy2, length, width, height, rotation, false);
+    }
+
+    /**
+     * 存一张 YUY2 帧。
+     *
+     * @param flipVertical CPU/YuvImage 行序与 GL 预览纹理方向不一致时，在编码前按行翻转。
+     */
+    public static String saveJpeg(Context ctx, byte[] yuy2, int length, int width, int height,
+                                  int rotation, boolean flipVertical) {
         String name = "CamPort_" + stamp() + ".jpg";
         try {
+            if (flipVertical) {
+                flipYuy2Rows(yuy2, width, height);
+            }
             YuvImage image = new YuvImage(yuy2, ImageFormat.YUY2, width, height, null);
             ByteArrayOutputStream jpg = new ByteArrayOutputStream(length / 4);
             image.compressToJpeg(new android.graphics.Rect(0, 0, width, height), 92, jpg);
@@ -94,6 +107,22 @@ public final class MediaSink {
             return name;
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /** YUY2 整行上下翻转；行内 Y/U/V 字节顺序保持不变。 */
+    private static void flipYuy2Rows(byte[] yuy2, int width, int height) {
+        final int rowBytes = width * 2;
+        if (rowBytes <= 0 || height <= 1 || yuy2.length < rowBytes * height) {
+            return;
+        }
+        byte[] tmp = new byte[rowBytes];
+        for (int top = 0, bottom = (height - 1) * rowBytes;
+             top < bottom;
+             top += rowBytes, bottom -= rowBytes) {
+            System.arraycopy(yuy2, top, tmp, 0, rowBytes);
+            System.arraycopy(yuy2, bottom, yuy2, top, rowBytes);
+            System.arraycopy(tmp, 0, yuy2, bottom, rowBytes);
         }
     }
 

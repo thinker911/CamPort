@@ -360,7 +360,7 @@ public class MainActivity extends Activity {
         }
         Recorder rec = new Recorder();
         try {
-            rec.start(this, session.width(), session.height(), 30, currentRotation);
+            rec.start(this, session.width(), session.height(), 30, currentRotation, true);
         } catch (Throwable t) {
             hint("录像启动失败：" + (t.getMessage() == null ? "编码器不可用" : t.getMessage()));
             return;
@@ -513,7 +513,9 @@ public class MainActivity extends Activity {
                     final int fh = height;
                     final int rot = currentRotation;
                     photoPool.execute(() -> {
-                        String saved = MediaSink.saveJpeg(MainActivity.this, copy, len, fw, fh, rot);
+                        /* 预览经 GL 纹理坐标显示；YuvImage 按 CPU 行序编码，落盘前补纵向翻转。 */
+                        String saved = MediaSink.saveJpeg(MainActivity.this, copy, len, fw, fh,
+                                rot, true);
                         runOnUiThread(() -> hint(saved == null
                                 ? "保存失败，检查存储权限"
                                 : "已保存 " + saved));

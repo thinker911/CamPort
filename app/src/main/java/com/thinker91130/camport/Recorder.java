@@ -38,6 +38,7 @@ public final class Recorder {
     private boolean muxing;
     private int width;
     private int height;
+    private boolean flipVertical;
     private byte[] nv12;
     private long startUs;
     private long lastPtsUs;
@@ -55,9 +56,15 @@ public final class Recorder {
     }
 
     public void start(Context ctx, int w, int h, int fps, int rotation) throws Exception {
+        start(ctx, w, h, fps, rotation, false);
+    }
+
+    public void start(Context ctx, int w, int h, int fps, int rotation,
+                      boolean outputVerticalFlip) throws Exception {
         appContext = ctx.getApplicationContext();
         width = w & ~1;
         height = h & ~1;
+        flipVertical = outputVerticalFlip;
         nv12 = new byte[width * height * 3 / 2];
         name = "CamPort_" + MediaSink.stamp() + ".mp4";
         int rate = Math.max(10, Math.min(30, fps));
@@ -340,7 +347,8 @@ public final class Recorder {
         int rowBytes = w * 2;
         int idx = 0;
         for (int y = 0; y < h; y++) {
-            int base = y * rowBytes;
+            int sourceY = flipVertical ? h - 1 - y : y;
+            int base = sourceY * rowBytes;
             for (int x = 0; x < w; x += 2) {
                 int p = base + x * 2;
                 nv12[idx++] = s[p];
@@ -350,7 +358,9 @@ public final class Recorder {
         int uv = ySize;
         int uvEnd = uv + (ySize / 2);
         for (int y = 0; y < h && uv < uvEnd; y += 2) {
-            int base = y * rowBytes;
+            /* 4:2:0 每个输出色度行对应一对 Y 行；翻转时取底部对应源行的 YUY2 色度。 */
+            int sourceChromaY = flipVertical ? h - 1 - y : y;
+            int base = sourceChromaY * rowBytes;
             for (int x = 0; x < w; x += 2) {
                 int p = base + x * 2;
                 if (uv + 2 > nv12.length) {
