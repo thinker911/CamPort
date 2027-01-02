@@ -21,6 +21,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -62,6 +64,7 @@ public class MainActivity extends Activity {
     /** 拍照：置位后由下一帧取走并落盘 */
     private volatile boolean photoWanted;
     private Recorder recorder;
+    private volatile boolean savingVideo;
     private final java.util.concurrent.ExecutorService photoPool =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
@@ -171,7 +174,6 @@ public class MainActivity extends Activity {
         findViewById(R.id.capCamera).setOnClickListener(v -> takePhoto());
         findViewById(R.id.capRecord).setOnClickListener(v -> toggleRecord());
         findViewById(R.id.capRotate).setOnClickListener(v -> toggleRotateArc());
-        findViewById(R.id.capReconnect).setOnClickListener(v -> manualReconnect());
         findViewById(R.id.capSettings).setOnClickListener(v -> openSettings());
 
         IntentFilter filter = new IntentFilter();
@@ -218,6 +220,15 @@ public class MainActivity extends Activity {
             stopSession();
         }
         refresh();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            /* USB 授权弹窗/系统栏临时滑出后，回到采集页要重新收起系统栏。 */
+            applySystemBars(currentDev);
+        }
     }
 
     private String streamSignature() {
@@ -281,20 +292,6 @@ public class MainActivity extends Activity {
         startActivity(new Intent(this, SettingsActivity.class));
     }
 
-    /** 手动 USB 设备复位 + 重新枚举：画面卡死/零帧时不用弯腰拔线 */
-    private void manualReconnect() {
-        CamSource s = session;
-        if (s == null) {
-            hint("还没连接设备");
-            return;
-        }
-        if (s.isReconnecting()) {
-            hint("正在重置重连…");
-            return;
-        }
-        s.reconnectUsb();
-    }
-
     // ---------------- 帧搬运 ----------------
 
     private void enqueueFrame(byte[] data, int length, int w, int h) {
@@ -350,11 +347,11 @@ public class MainActivity extends Activity {
 
     private void toggleRecord() {
         if (recorder != null) {
-            Recorder rec = recorder;
-            recorder = null;
-            String name = rec.stop();
-            setRecordingUi(false);
-            hint(name == null ? "录像已停止" : "已保存 " + name);
+            stopRecordingAsync();
+            return;
+        }
+        if (savingVideo) {
+            hint("上一段视频还在保存，请稍候");
             return;
         }
         if (session == null) {
@@ -371,6 +368,39 @@ public class MainActivity extends Activity {
         recorder = rec;
         setRecordingUi(true);
         hint("开始录制");
+    }
+
+    private void stopRecordingAsync() {
+        final Recorder rec = recorder;
+        if (rec == null) {
+            return;
+        }
+        recorder = null;
+        savingVideo = true;
+        setRecordingUi(false);
+        hint("正在保存录像…");
+        photoPool.execute(() -> {
+            String name = null;
+            Throwable error = null;
+            try {
+                name = rec.stop();
+            } catch (Throwable t) {
+                error = t;
+            } finally {
+                savingVideo = false;
+            }
+            final String saved = name;
+            final Throwable err = error;
+            runOnUiThread(() -> {
+                if (err != null) {
+                    hint("录像保存失败：" + err.getMessage());
+                } else if (saved == null) {
+                    hint("录像已停止，但没有写入有效画面");
+                } else {
+                    hint("已保存 " + saved);
+                }
+            });
+        });
     }
 
     private void setRecordingUi(boolean on) {
@@ -517,8 +547,10 @@ public class MainActivity extends Activity {
             }
         };
 
-        /* 采集卡 bulk 通路保持自研实现不动；UVC 摄像头/内窥镜改用成熟 libuvc 栈。 */
-        if (dev.kind == DeviceScanner.Kind.CAPTURE) {
+        /* 普通采集卡（bulk）暂留自研 usbfs 栈；MACROSILICON 345f:2130 这类 USB3/MJPEG
+           采集棒改走 libuvc：旧栈不支持 MJPEG，且会默认尝试 YUY2 1080p60 高带宽档。
+           UVC 摄像头/内窥镜同样走已验证可出帧的 libuvc 栈。 */
+        if (dev.kind == DeviceScanner.Kind.CAPTURE && !isLibuvcCapture(dev)) {
             session = new UvcSession(this, dev, listener);
         } else {
             session = new UvcLibSession(this, dev, listener);
@@ -561,10 +593,7 @@ public class MainActivity extends Activity {
 
     private void stopSession() {
         if (recorder != null) {
-            Recorder rec = recorder;
-            recorder = null;
-            rec.stop();
-            setRecordingUi(false);
+            stopRecordingAsync();
         }
         if (session != null) {
             Diag.log(this, "stop session");
@@ -582,6 +611,15 @@ public class MainActivity extends Activity {
     private String kindLabel(DeviceScanner.Dev dev) {
         return dev == null ? "—"
                 : (dev.kind == DeviceScanner.Kind.CAPTURE ? "采集卡（横屏）" : "摄像头（竖屏）");
+    }
+
+    /** 已验证需要走 libuvc/MJPEG 路径的采集棒；其他采集卡先保持原 bulk 实现。 */
+    private boolean isLibuvcCapture(DeviceScanner.Dev dev) {
+        if (dev == null || dev.device == null) {
+            return false;
+        }
+        return dev.device.getVendorId() == 0x345f
+                && dev.device.getProductId() == 0x2130;
     }
 
     private void applyViewPrefs() {
@@ -616,6 +654,40 @@ public class MainActivity extends Activity {
         }
         if (getRequestedOrientation() != target) {
             setRequestedOrientation(target);
+        }
+        applySystemBars(dev);
+    }
+
+    /** 采集卡监看时隐藏状态栏/导航栏；摄像头和未连接状态保持普通页面行为。 */
+    private void applySystemBars(DeviceScanner.Dev dev) {
+        final boolean capture = dev != null && dev.kind == DeviceScanner.Kind.CAPTURE;
+        final View decor = getWindow().getDecorView();
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(!capture);
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller == null) {
+                return;
+            }
+            final int bars = WindowInsets.Type.statusBars()
+                    | WindowInsets.Type.navigationBars();
+            if (capture) {
+                controller.hide(bars);
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            } else {
+                controller.show(bars);
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+            if (capture) {
+                flags |= View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            }
+            decor.setSystemUiVisibility(flags);
         }
     }
 

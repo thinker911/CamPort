@@ -5,6 +5,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
+import android.os.SystemClock;
 
 import java.nio.ByteBuffer;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -120,22 +121,45 @@ public final class Recorder {
 
     public String stop() {
         running = false;
-        if (worker != null) {
+        Thread w = worker;
+        if (w != null) {
             try {
-                worker.join(600);
+                w.join(800);
             } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
             }
             worker = null;
         }
-        String label = name;
+
+        final String label = name;
+        boolean muxerStopped = false;
         try {
             if (codec != null) {
-                try {
-                    drain(true);
-                } catch (Throwable ignored) {
-                }
+                /* 必须显式送 EOS，再等编码器吐完尾部；旧代码只把 running 置 false，
+                   drain(true) 又在 TRY_AGAIN 时死循环，导致停止按钮/UI 线程永久卡住。 */
+                boolean eosQueued = queueEndOfStream();
+                boolean eosSeen = eosQueued && drainUntilEos(2500);
+                Diag.log(appContext, "record stop eosQueued=" + eosQueued
+                        + " eosSeen=" + eosSeen + " muxing=" + muxing
+                        + " framesPts=" + lastPtsUs);
             }
+        } catch (Throwable t) {
+            Diag.log(appContext, "record drain failed: " + t);
         } finally {
+            try {
+                if (muxer != null && muxing) {
+                    muxer.stop();
+                    muxerStopped = true;
+                }
+            } catch (Throwable t) {
+                Diag.log(appContext, "record muxer.stop failed: " + t);
+            }
+            try {
+                if (muxer != null) {
+                    muxer.release();
+                }
+            } catch (Throwable ignored) {
+            }
             try {
                 if (codec != null) {
                     codec.stop();
@@ -148,21 +172,11 @@ public final class Recorder {
                 }
             } catch (Throwable ignored) {
             }
-            try {
-                if (muxer != null) {
-                    if (muxing) {
-                        muxer.stop();
-                    }
-                }
-            } catch (Throwable ignored) {
+            if (muxerStopped) {
+                MediaSink.finishVideo(appContext, video);
+            } else {
+                Diag.log(appContext, "record 没有可写入的视频轨，不标记完成: " + label);
             }
-            try {
-                if (muxer != null) {
-                    muxer.release();
-                }
-            } catch (Throwable ignored) {
-            }
-            MediaSink.finishVideo(appContext, video);
             try {
                 if (video != null && video.pfd != null) {
                     video.pfd.close();
@@ -176,7 +190,68 @@ public final class Recorder {
             track = -1;
         }
         queue.clear();
+        spare.clear();
         return label;
+    }
+
+    private boolean queueEndOfStream() {
+        MediaCodec c = codec;
+        if (c == null) {
+            return false;
+        }
+        try {
+            for (int i = 0; i < 20; i++) {
+                int in = c.dequeueInputBuffer(2000);
+                if (in >= 0) {
+                    long pts = Math.max(0, lastPtsUs);
+                    c.queueInputBuffer(in, 0, 0, pts,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                    return true;
+                }
+                SystemClock.sleep(2);
+            }
+        } catch (Throwable t) {
+            Diag.log(appContext, "record queue EOS failed: " + t);
+        }
+        return false;
+    }
+
+    private boolean drainUntilEos(long timeoutMs) {
+        final long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            int out;
+            try {
+                out = codec.dequeueOutputBuffer(info, 10_000);
+            } catch (Throwable t) {
+                Diag.log(appContext, "record dequeue failed: " + t);
+                return false;
+            }
+            if (out == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                continue;
+            } else if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (muxer != null && !muxing) {
+                    track = muxer.addTrack(codec.getOutputFormat());
+                    muxer.start();
+                    muxing = true;
+                }
+            } else if (out >= 0) {
+                ByteBuffer buf = codec.getOutputBuffer(out);
+                if (buf != null && info.size > 0 && muxing && track >= 0
+                        && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    buf.position(info.offset);
+                    buf.limit(info.offset + info.size);
+                    muxer.writeSampleData(track, buf, info);
+                }
+                boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                codec.releaseOutputBuffer(out, false);
+                if (eos) {
+                    return true;
+                }
+            } else {
+                return false;
+            }
+        }
+        return false;
     }
 
     private void loop() {

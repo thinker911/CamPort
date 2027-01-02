@@ -61,6 +61,8 @@ public final class UvcSession implements CamSource {
     private final Object lifeLock = new Object();
     private volatile boolean disposed;
     private int reconnectCount;
+    private final java.util.concurrent.atomic.AtomicBoolean silentNoted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -115,6 +117,7 @@ public final class UvcSession implements CamSource {
     }
 
     private void openAndStart() throws Failure {
+        silentNoted.set(false);
         UsbManager manager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
         UsbDevice device = usbDevice != null ? usbDevice : target.device;
         if (manager == null) {
@@ -224,6 +227,11 @@ public final class UvcSession implements CamSource {
         Diag.log(context, "claim ok id=" + streamIf.getId() + " alt="
                 + streamIf.getAlternateSetting());
 
+        /* 0.3.66：把 VideoControl 接口也接管，并尽力打开自动曝光。
+           部分廉价模组在“手动曝光/自动曝光关闭”的默认状态下只回零长包、一帧都不出。 */
+        claimControl(info);
+        enableAutoExposure(info);
+
         // wMaxPacketSize 的 bit12:11 是每微帧额外的 transaction 数：5120 = 1024 × (1+2) → 实际 3072
         int rawPacket = streamEp.getMaxPacketSize();
         int basePacket = rawPacket & 0x7FF;
@@ -232,22 +240,110 @@ public final class UvcSession implements CamSource {
         int probePayload = bulk ? Math.max(maxPayload, 16384) : maxPayload;
         Diag.log(context, "endpoint raw=" + rawPacket + " base=" + basePacket
                 + " mult=" + mult + " payload=" + maxPayload);
-        boolean negotiated = negotiate(connection, streamIf.getId(), format.index, frame.index,
-                interval, frameSize, probePayload);
-        state = negotiated ? "probe/commit 已提交" : "probe 被拒，仍尝试开流";
 
-        if (connection.setInterface(streamIf)) {
+        /* 0.3.68：实测这台模组只有 320x240 档真的出数据（640x480 两档全零），
+           而且“停流→回 alt0→再 commit”的第二次尝试一律零数据。
+           所以探测成功后必须原地接管这同一个流，绝不能再停掉重建。 */
+        int packets = bulk ? 0 : 16;
+        if (!bulk) {
+            if (probeIsocKeepAlive(connection, streamIf, format, frame, interval,
+                    maxPayload, probePayload, altZeroInterface, packets)) {
+                return;   /* 流已在跑，取流线程由下面统一启动 */
+            }
+            Diag.log(context, "sweep 全部档位零数据，回落到默认档");
+        }
+
+        armNative(connection, streamIf, format, frame, interval, maxPayload, probePayload,
+                bulk, packets);
+        startWorkerLoop(width * height * 2);
+    }
+
+    /** 按候选档位依次真开流探测；第一档有数据就保留这条流并返回 true。 */
+    private boolean probeIsocKeepAlive(UsbDeviceConnection conn, UsbInterface streamIf,
+                                       UvcDescriptors.Format format, UvcDescriptors.Frame first,
+                                       int firstInterval, int maxPayload, int probePayload,
+                                       UsbInterface altZero, int packets) {
+        java.util.List<Pick> cands = new java.util.ArrayList<>();
+        cands.add(new Pick(first, firstInterval, packets));
+        addCand(cands, format, 640, 480, 333333);
+        addCand(cands, format, 320, 240, 333333);
+        addCand(cands, format, 176, 144, 333333);
+
+        for (Pick c : cands) {
+            String tag = c.frame.width + "x" + c.frame.height + "@"
+                    + Math.round(10000000f / Math.max(1, c.interval)) + "fps p" + c.packets;
+            try {
+                listener.onState("正在测试 " + tag + "…");
+            } catch (Throwable ignored) {
+            }
+            try {
+                armNative(conn, streamIf, format, c.frame, c.interval, maxPayload, probePayload,
+                        false, c.packets);
+            } catch (Failure failure) {
+                Diag.log(context, "sweep " + tag + " 开流失败 " + failure.getMessage());
+                try {
+                    UvcIsoc.stop();
+                } catch (Throwable ignored) {
+                }
+                backToAltZero(conn, altZero);
+                continue;
+            }
+            long t0 = SystemClock.elapsedRealtime();
+            int kb = 0;
+            int pk = 0;
+            while (SystemClock.elapsedRealtime() - t0 < 1500) {
+                SystemClock.sleep(200);
+                int[] st = UvcIsoc.stats();
+                if (st != null) {
+                    kb = at(st, 44);
+                    pk = at(st, 13);
+                }
+                if (kb > 0) {
+                    break;
+                }
+            }
+            Diag.log(context, "sweep " + tag + " dataKB=" + kb + " pkts=" + pk
+                    + " 用时=" + (SystemClock.elapsedRealtime() - t0) + "ms");
+            if (kb > 0) {
+                state = "档位 " + tag;
+                Diag.log(context, "sweep 选中并保持 " + tag);
+                try {
+                    listener.onState(state);
+                } catch (Throwable ignored) {
+                }
+                return true;
+            }
+            /* 零数据：停掉 native，回 alt0，再试下一档 */
+            try {
+                UvcIsoc.stop();
+            } catch (Throwable ignored) {
+            }
+            backToAltZero(conn, altZero);
+        }
+        return false;
+    }
+
+    /** 协商 + setInterface + native 开流并记录参数；不含取流线程。 */
+    private void armNative(UsbDeviceConnection conn, UsbInterface streamIf,
+                           UvcDescriptors.Format format, UvcDescriptors.Frame fr, int interval,
+                           int maxPayload, int probePayload, boolean bulk, int packets)
+            throws Failure {
+        int fs = fr.width * fr.height * 2;
+        boolean negotiated = negotiate(conn, streamIf.getId(), format.index, fr.index, interval,
+                fs, probePayload);
+        state = negotiated ? "probe/commit 已提交" : "probe 被拒，仍尝试开流";
+        if (conn.setInterface(streamIf)) {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " ok");
         } else {
             Diag.log(context, "setInterface alt=" + streamIf.getAlternateSetting() + " 失败");
         }
 
         /* 0.3.60：等时 URB 池只给 16 只（32 只会把主控调度卡死，实测 0 帧）；环靠每只 16 包加深 */
-        int urbs = bulk ? 24 : 16;
-        int packets = bulk ? 0 : 16;
-        this.urbs = urbs;
+        width = fr.width;
+        height = fr.height;
+        this.urbs = bulk ? 24 : 16;
         this.bulkMode = bulk;
-        this.nativeFrameSize = frameSize;
+        this.nativeFrameSize = fs;
         this.nativeMaxPayload = maxPayload;
         this.nativePackets = packets;
         this.nativeBulkPayload = bulk ? negotiatedPayload : 0;
@@ -260,8 +356,8 @@ public final class UvcSession implements CamSource {
         lastRestartAt = 0;
         Diag.loopLastAt = 0;
         Diag.loopTicks = 0;
-        int started = UvcIsoc.start(connection.getFileDescriptor(), streamEp.getAddress(),
-                maxPayload, frameSize, urbs, packets, bulk ? negotiatedPayload : 0, bulk);
+        int started = UvcIsoc.start(conn.getFileDescriptor(), streamEp.getAddress(),
+                maxPayload, fs, this.urbs, packets, bulk ? negotiatedPayload : 0, bulk);
         if (started <= 0) {
             String err = safeLastError();
             if (!err.isEmpty()) {
@@ -270,17 +366,133 @@ public final class UvcSession implements CamSource {
             close();
             throw fail("native 开流失败（" + started + "）" + (err.isEmpty() ? "" : " " + err));
         }
-
         Diag.log(context, "started urbs=" + started + " id=" + streamIf.getId() + " alt="
                 + streamIf.getAlternateSetting() + " ep=0x"
                 + Integer.toHexString(streamEp.getAddress()) + " maxPacket=" + maxPayload
-                + " bulk=" + bulk + " frameCap=" + frameSize);
+                + " bulk=" + bulk + " frameCap=" + fs);
         Log.i(TAG, "stream started urbs=" + started + " " + width + "x" + height
                 + " interval=" + interval);
+    }
 
+    private void startWorkerLoop(int loopFrameSize) {
         running = true;
-        worker = new Thread(() -> loop(frameSize), "camport-frames");
+        worker = new Thread(() -> loop(loopFrameSize), "camport-frames");
         worker.start();
+    }
+
+    /** 探测结果：真能拿到数据的档位。 */
+    private static final class Pick {
+        final UvcDescriptors.Frame frame;
+        final int interval;
+        final int packets;
+
+        Pick(UvcDescriptors.Frame frame, int interval, int packets) {
+            this.frame = frame;
+            this.interval = interval;
+            this.packets = packets;
+        }
+    }
+
+
+    private void addCand(java.util.List<Pick> out, UvcDescriptors.Format format,
+                         int w, int h, int interval) {
+        UvcDescriptors.Frame f = null;
+        for (UvcDescriptors.Frame it : format.frames) {
+            if (it.width == w && it.height == h) {
+                f = it;
+                break;
+            }
+        }
+        if (f == null) {
+            return;
+        }
+        if (!f.intervals.isEmpty() && !f.intervals.contains(interval)) {
+            /* 离散表里没有就不硬塞，改用设备默认 */
+            interval = f.defaultInterval > 0 ? f.defaultInterval : interval;
+        }
+        for (Pick p : out) {
+            if (p.frame == f && p.interval == interval) {
+                return;
+            }
+        }
+        out.add(new Pick(f, interval, 16));
+    }
+
+    private void backToAltZero(UsbDeviceConnection conn, UsbInterface altZero) {
+        if (conn == null || altZero == null) {
+            return;
+        }
+        try {
+            conn.setInterface(altZero);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 打开流成功后的空包看门狗：只记录一次，不自动重启。 */
+    private void noteSilentIfNeeded(int frames) {
+        if (frames > 0 || silentNoted.get()) {
+            return;
+        }
+        silentNoted.set(true);
+        Diag.log(context, "2s 内 0 帧：设备已进入流但无数据负载（零长包），"
+                + "如换线/换口无效，请先拔插 USB 再看一次");
+    }
+
+    /** 让模组真正开始出帧：接管 VideoControl 接口（部分机型/模组的控制请求需要它才生效）。 */
+    private void claimControl(UvcDescriptors.Info info) {
+        if (connection == null || info == null || info.vcInterface < 0) {
+            return;
+        }
+        try {
+            UsbDevice d = usbDevice;
+            for (int i = 0; i < d.getInterfaceCount(); i++) {
+                UsbInterface itf = d.getInterface(i);
+                if (itf.getId() != info.vcInterface || itf.getAlternateSetting() != 0) {
+                    continue;
+                }
+                boolean ok = connection.claimInterface(itf, true);
+                Diag.log(context, "claim VC id=" + itf.getId() + (ok ? " ok" : " 失败"));
+                return;
+            }
+        } catch (Throwable t) {
+            Diag.log(context, "claim VC 异常 " + t);
+        }
+    }
+
+    /**
+     * 读取并尽量打开自动曝光（UVC CT_AE_MODE，CS=0x02）。
+     * 1=手动 2=自动 4=快门优先 8=光圈优先；非手动就保持原状不打扰。
+     */
+    private void enableAutoExposure(UvcDescriptors.Info info) {
+        if (connection == null || info == null) {
+            return;
+        }
+        int u = info.processingUnitId >= 0 ? info.processingUnitId : info.terminalId;
+        if (u < 0) {
+            return;
+        }
+        int iface = Math.max(0, info.vcInterface);
+        try {
+            byte[] cur = new byte[1];
+            int rc = connection.controlTransfer(0xA1, 0x81, 0x0200, (u << 8) | iface, cur, 1, 0);
+            int mode = rc > 0 ? (cur[0] & 0xFF) : -1;
+            Diag.log(context, "AE mode cur=" + mode + " rc=" + rc
+                    + " unit=" + u + " iface=" + iface);
+            if (mode == 1) {
+                byte[] set = {0x08};   // 光圈优先，最接近“自动”
+                int src = connection.controlTransfer(0x21, 0x01, 0x0200, (u << 8) | iface,
+                        set, 1, 0);
+                Diag.log(context, "AE mode set=8 rc=" + src);
+                if (src < 0) {
+                    byte[] manual = {0x02};
+                    int rc2 = connection.controlTransfer(0x21, 0x01, 0x0200, (u << 8) | iface,
+                            manual, 1, 0);
+                    Diag.log(context, "AE mode set=2 rc=" + rc2);
+                }
+            }
+        } catch (Throwable t) {
+            Diag.log(context, "AE 设置异常 " + t);
+        }
     }
 
     public void stop() {
@@ -712,6 +924,9 @@ public final class UvcSession implements CamSource {
                 }
                 if (n <= 0) {
                     /* 0.3.60：开流 3 秒仍零帧就写一行，省得下次拿到报告还要猜是不是没数据 */
+                    if (frames == 0 && now - windowStart >= 3000) {
+                        noteSilentIfNeeded(frames);
+                    }
                     if (frames == 0 && !zeroLogged && now - windowStart >= 3000) {
                         zeroLogged = true;
                         int[] zs = UvcIsoc.stats();
